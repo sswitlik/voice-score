@@ -41,6 +41,11 @@
   #needle { position: absolute; top: 0; left: 50%; width: 4px; height: 100%; background: #6f6; border-radius: 2px; transition: left 0.08s; }
   #result { display: none; text-align: left; max-width: 600px; margin: 20px auto 0; }
   #result h3 { margin: 0 0 6px; font-size: 1rem; color: #aaa; font-weight: normal; }
+  #dAbc { display: block; width: 100%; box-sizing: border-box; color: #eee; resize: vertical; min-height: 8em; overflow: hidden; }
+  #dAbc:focus { outline: none; border-color: #9ad; }
+  #dDirty { color: #fc6; font-size: 0.85rem; margin: 0 0 8px; }
+  [hidden] { display: none !important; }
+  .small.primary { background: #2e7d32; }
   #abc, #dAbc { background: #1b1b1b; border: 1px solid #333; border-radius: 6px; padding: 10px; font: 15px/1.5 ui-monospace, Menlo, monospace; white-space: pre-wrap; word-break: break-word; margin: 0 0 8px; }
   .small { font-size: 0.85rem; padding: 6px 14px; background: #333; }
   #version { color: #666; font-size: 0.8rem; margin-top: 14px; }
@@ -103,8 +108,13 @@ window.addEventListener('unhandledrejection', e => log('UNHANDLED ' + (e.reason 
   <div id="detail">
     <h2 id="dName"></h2>
     <div id="dMeta" class="meta"></div>
-    <pre id="dAbc" style="margin-top:12px"></pre>
-    <div class="actions">
+    <textarea id="dAbc" style="margin-top:12px" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off"></textarea>
+    <p id="dDirty" hidden>Unsaved changes</p>
+    <div class="actions" id="dEditActions" hidden>
+      <button id="dSave" class="small primary">Save</button>
+      <button id="dRevert" class="small">Revert</button>
+    </div>
+    <div class="actions" style="margin-top:8px">
       <button id="dCopy" class="small">Copy ABC</button>
       <button id="dRename" class="small">Rename</button>
       <button id="dDelete" class="small danger">Delete</button>
@@ -529,14 +539,41 @@ function renderList() {
 }
 
 let currentId = null;
+const dAbc = document.getElementById('dAbc');
+const isDirty = () => {
+  const m = currentId && loadMelodies().find(x => x.id === currentId);
+  return !!m && dAbc.value !== m.abc;
+};
+function autoGrow() { dAbc.style.height = 'auto'; dAbc.style.height = dAbc.scrollHeight + 2 + 'px'; }
+function showDirty() {
+  const d = isDirty();
+  document.getElementById('dDirty').hidden = !d;
+  document.getElementById('dEditActions').hidden = !d;
+}
 function renderDetail(id) {
   const m = loadMelodies().find(x => x.id === id);
   if (!m) { location.hash = '#/melodies'; return; }
   currentId = id;
   document.getElementById('dName').textContent = m.name;
-  document.getElementById('dMeta').textContent = fmtDate(m.created) + ' · ' + m.bpm + ' BPM';
-  document.getElementById('dAbc').textContent = m.abc;
+  document.getElementById('dMeta').textContent = fmtDate(m.created) + ' · ' + m.bpm + ' BPM' + (m.edited ? ' · edited ' + fmtDate(m.edited) : '');
+  dAbc.value = m.abc;
+  showDirty();
+  requestAnimationFrame(autoGrow);
 }
+dAbc.addEventListener('input', () => { autoGrow(); showDirty(); });
+document.getElementById('dSave').addEventListener('click', () => {
+  const abc = dAbc.value;
+  const t = /^T:(.*)$/m.exec(abc);
+  updateMelody(currentId, (list, i) => {
+    list[i].abc = abc;
+    list[i].edited = new Date().toISOString();
+    if (t && t[1].trim()) list[i].name = t[1].trim(); // the T: line is the name
+  });
+  log('edited ' + currentId);
+  renderDetail(currentId);
+});
+document.getElementById('dRevert').addEventListener('click', () => renderDetail(currentId));
+window.addEventListener('beforeunload', e => { if (isDirty()) { e.preventDefault(); e.returnValue = ''; } });
 
 function updateMelody(id, fn) {
   const list = loadMelodies();
@@ -545,7 +582,7 @@ function updateMelody(id, fn) {
   if (fn(list, i) !== false) saveMelodies(list);
 }
 
-document.getElementById('dCopy').addEventListener('click', () => copyText(document.getElementById('dAbc').textContent, 'ABC'));
+document.getElementById('dCopy').addEventListener('click', () => copyText(dAbc.value, 'ABC'));
 document.getElementById('dRename').addEventListener('click', () => {
   const m = loadMelodies().find(x => x.id === currentId);
   if (!m) return;
@@ -553,7 +590,10 @@ document.getElementById('dRename').addEventListener('click', () => {
   if (!name || name === m.name) return;
   updateMelody(currentId, (list, i) => { list[i].name = name; list[i].abc = setTitle(list[i].abc, name); });
   log('renamed ' + currentId + ' to ' + name);
+  const draft = setTitle(dAbc.value, name); // keep unsaved edits, just retitle them
   renderDetail(currentId);
+  dAbc.value = draft;
+  showDirty();
 });
 document.getElementById('dDelete').addEventListener('click', () => {
   const m = loadMelodies().find(x => x.id === currentId);
@@ -566,8 +606,16 @@ openSavedBtn.addEventListener('click', () => { if (lastSavedId) location.hash = 
 
 // ---------- Views (hash routing, so the phone's Back button works) ----------
 
+let lastHash = location.hash;
 function route() {
   const h = location.hash;
+  if (h !== lastHash && lastHash.startsWith('#/melody/') && isDirty()) {
+    if (!confirm('Discard unsaved changes to the notation?')) {
+      history.pushState(null, '', lastHash); // stay on the melody, keep the edits
+      return;
+    }
+  }
+  lastHash = h;
   let view = 'record';
   if (h.startsWith('#/melody/')) { view = 'melody'; renderDetail(decodeURIComponent(h.slice(9))); }
   else if (h === '#/melodies') { view = 'melodies'; renderList(); }
