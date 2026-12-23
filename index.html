@@ -33,6 +33,18 @@
   #controls { display: flex; gap: 12px; justify-content: center; align-items: center; flex-wrap: wrap; }
   #controls label { color: #aaa; }
   #bpm { width: 4.5em; font-size: 1.1rem; padding: 8px; border-radius: 8px; border: 1px solid #444; background: #222; color: #eee; text-align: center; }
+  #recSettings { max-width: 420px; margin: 14px auto 0; text-align: left; background: #1b1b1b; border: 1px solid #333; border-radius: 8px; }
+  #recSettings summary { padding: 10px 12px; cursor: pointer; color: #ddd; }
+  #rsSummary { color: #888; font-size: 0.85rem; margin-left: 6px; }
+  #recSettings .rs { padding: 0 12px 12px; }
+  .rsrow { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 8px 0; border-top: 1px solid #262626; }
+  .rsrow.col { flex-direction: column; align-items: stretch; }
+  .rsrow small { display: block; color: #888; font-size: 0.75rem; margin-top: 2px; }
+  .rsrow b { color: #9ad; font-weight: normal; }
+  .rsrow select { font-size: 1rem; padding: 6px; border-radius: 6px; background: #222; color: #eee; border: 1px solid #444; }
+  .rsrow input[type=checkbox] { width: 22px; height: 22px; accent-color: #9ad; flex: none; }
+  .rsrow input[type=range] { accent-color: #9ad; width: 100%; }
+  #recSettings[aria-disabled=true] { opacity: 0.5; pointer-events: none; }
   #status { color: #fc6; min-height: 1.4em; margin-top: 12px; font-size: 1.2rem; }
   #freq { font-size: 3.5rem; font-variant-numeric: tabular-nums; margin: 12px 0 4px; }
   #note { font-size: 1.6rem; color: #9ad; }
@@ -123,6 +135,22 @@ window.addEventListener('unhandledrejection', e => log('UNHANDLED ' + (e.reason 
   <label for="bpm">Tempo</label><input id="bpm" type="number" min="30" max="240" value="80"><label>BPM</label>
   <button id="rec">Record</button>
 </div>
+<details id="recSettings">
+  <summary>Settings <span id="rsSummary"></span></summary>
+  <div class="rs">
+    <label class="rsrow"><span>Ignore pauses<small>Each note lasts until the next one; gaps never become rests</small></span><input id="rsPauses" type="checkbox"></label>
+    <label class="rsrow"><span>Unit note length (L:)<small>The length written without a number</small></span>
+      <select id="rsL"><option value="4">1/4</option><option value="8">1/8</option><option value="16">1/16</option></select></label>
+    <label class="rsrow"><span>Shortest note<small>The timing grid notes snap to</small></span>
+      <select id="rsGrid"><option value="8">1/8</option><option value="16">1/16</option><option value="32">1/32</option></select></label>
+    <label class="rsrow"><span>Triplets<small>Eighth triplets (sixteenth triplets on the 1/32 grid)</small></span><input id="rsTriplets" type="checkbox"></label>
+    <label class="rsrow col"><span>New note when pitch moves by <b id="rsSplitVal"></b><small>Lower splits wobbly notes; higher merges close notes</small></span>
+      <input id="rsSplit" type="range" min="30" max="150" step="5"></label>
+    <label class="rsrow col"><span>Shortest sound kept as a note <b id="rsMinVal"></b><small>Shorter blips are dropped</small></span>
+      <input id="rsMin" type="range" min="30" max="250" step="10"></label>
+    <button id="rsReset" class="small">Reset to defaults</button>
+  </div>
+</details>
 <div id="status"></div>
 <div id="freq">–</div>
 <div id="note">–</div>
@@ -207,9 +235,8 @@ window.addEventListener('unhandledrejection', e => log('UNHANDLED ' + (e.reason 
 <script>
 const NAMES = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
 const BEATS_PER_BAR = 4;            // M:4/4
-const UNITS_PER_BEAT = 12;          // 1/12 beat: fits both sixteenths (3) and eighth triplets (4)
+const UNITS_PER_BEAT = 24;          // 1/24 beat: fits eighths to 32nds (12, 6, 3) and eighth/sixteenth triplets (8, 4)
 const UNITS_PER_BAR = BEATS_PER_BAR * UNITS_PER_BEAT;
-const MIN_NOTE_SEC = 0.06;          // shorter blips are dropped
 
 const btn = document.getElementById('rec');
 const bpmEl = document.getElementById('bpm');
@@ -365,6 +392,7 @@ async function start(m) {
   if (m === 'train') trainStarted();
   else {
     resultEl.style.display = 'none';
+    document.getElementById('recSettings').setAttribute('aria-disabled', 'true');
     btn.textContent = 'Stop';
     btn.classList.add('recording');
   }
@@ -382,6 +410,7 @@ function stop() {
   const m = mode;
   mode = null;
   if (m === 'train') { trainStopped(); return; }
+  document.getElementById('recSettings').removeAttribute('aria-disabled');
   btn.textContent = 'Record';
   btn.classList.remove('recording');
   statusEl.textContent = '';
@@ -402,11 +431,13 @@ function median(a) {
 }
 
 // Split pitch frames into notes {start, end (seconds), midi}.
-function segment(frames) {
+// st.splitCents: how far the pitch must move to start a new note; st.minNoteMs: shorter blips are dropped.
+function segment(frames, st) {
+  const minNoteSec = st.minNoteMs / 1000, split = st.splitCents / 100;
   const notes = [];
   let cur = null, nulls = 0, devs = [];
   const close = endT => {
-    if (cur && endT - cur.start >= MIN_NOTE_SEC) notes.push({ start: cur.start, end: endT, midi: Math.round(median(cur.ms)) });
+    if (cur && endT - cur.start >= minNoteSec) notes.push({ start: cur.start, end: endT, midi: Math.round(median(cur.ms)) });
     cur = null;
   };
   for (const f of frames) {
@@ -417,7 +448,7 @@ function segment(frames) {
     }
     nulls = 0;
     if (!cur) { cur = { start: f.t, ms: [f.m], lastT: f.t }; continue; }
-    if (Math.abs(f.m - median(cur.ms.slice(-15))) > 0.7) {
+    if (Math.abs(f.m - median(cur.ms.slice(-15))) > split) {
       devs.push(f);
       if (devs.length === 3) { // pitch moved for ~50 ms: a new note
         close(devs[0].t);
@@ -435,30 +466,42 @@ function segment(frames) {
   return notes;
 }
 
-// Snap notes to the grid. Each beat is either straight sixteenths or eighth triplets,
-// whichever fits the note starts/ends in that beat better. Returns notes in 1/12-beat units.
-function quantize(notes) {
-  const toBeat = t => (t - t0) / beatDur;
+// Snap notes to the grid. Each beat is either straight (eighths, sixteenths or 32nds, from the settings)
+// or triplets (if allowed), whichever fits the note starts/ends in that beat better.
+// Returns notes in 1/24-beat units.
+function quantize(notes, rec, st) {
+  const g = Number(st.grid) / 4;              // straight grid points per beat: 2, 4 or 8
+  const tp = Number(st.grid) === 32 ? 6 : 3;  // triplets: eighth triplets, or sixteenth triplets on the 1/32 grid
+  // Straight-or-triplet is decided per span: a beat for eighth triplets, half a beat for sixteenth triplets.
+  const spanBeats = tp === 3 ? 1 : 0.5;
+  const spanUnits = UNITS_PER_BEAT * spanBeats;
+  const spanOf = x => Math.floor((x + 0.1 * spanBeats) / spanBeats);
+  const toBeat = t => (t - rec.t0) / rec.beatDur;
   const events = [];
   for (const n of notes) { events.push(toBeat(n.start)); events.push(toBeat(n.end)); }
   const triplet = new Set();
-  const byBeat = new Map();
-  for (const x of events) {
-    const b = Math.floor(x + 0.1);
-    if (!byBeat.has(b)) byBeat.set(b, []);
-    byBeat.get(b).push(x);
-  }
-  for (const [b, xs] of byBeat) {
-    let e4 = 0, e3 = 0, offTriplet = false;
-    for (const x of xs) {
-      e4 += (x - Math.round(x * 4) / 4) ** 2;
-      e3 += (x - Math.round(x * 3) / 3) ** 2;
-      if (Math.round(x * 3) % 3 !== 0) offTriplet = true;
+  triplet.spanUnits = spanUnits;
+  if (st.triplets) {
+    const bySpan = new Map();
+    for (const x of events) {
+      const b = spanOf(x);
+      if (!bySpan.has(b)) bySpan.set(b, []);
+      bySpan.get(b).push(x);
     }
-    if (offTriplet && e3 < 0.5 * e4) triplet.add(b);
+    for (const [b, xs] of bySpan) {
+      let eS = 0, eT = 0, offGrid = false;
+      for (const x of xs) {
+        eS += (x - Math.round(x * g) / g) ** 2;
+        eT += (x - Math.round(x * tp) / tp) ** 2;
+        const q = Math.round(x * tp) / tp * g; // triplet snap point, in straight-grid steps
+        if (Math.abs(q - Math.round(q)) > 1e-6) offGrid = true; // a point only triplets can reach
+      }
+      if (offGrid && eT < 0.5 * eS) triplet.add(b);
+    }
   }
-  const snap = x => triplet.has(Math.floor(x + 0.1)) ? Math.round(x * 3) * 4 : Math.round(x * 4) * 3;
-  const stepAt = u => triplet.has(Math.floor(u / UNITS_PER_BEAT)) ? 4 : 3;
+  const isT = x => triplet.has(spanOf(x));
+  const snap = x => isT(x) ? Math.round(x * tp) * (UNITS_PER_BEAT / tp) : Math.round(x * g) * (UNITS_PER_BEAT / g);
+  const stepAt = u => triplet.has(Math.floor(u / spanUnits)) ? UNITS_PER_BEAT / tp : UNITS_PER_BEAT / g;
 
   const out = [];
   for (const n of notes) {
@@ -469,6 +512,8 @@ function quantize(notes) {
     if (out.length && out[out.length - 1].e > s) out[out.length - 1].e = s;
     out.push({ s, e, midi: n.midi });
   }
+  // Ignore pauses: each note lasts until the next one starts, so gaps never become rests.
+  if (st.ignorePauses) for (let k = 0; k < out.length - 1; k++) out[k].e = out[k + 1].s;
   return { qnotes: out, triplet };
 }
 
@@ -489,12 +534,21 @@ function abcPitch(midi, acc) {
   return prefix + name;
 }
 
-// Note lengths in sixteenths (L:1/16) that need no tie.
-const PLAIN_LENGTHS = [16, 12, 8, 6, 4, 3, 2, 1];
-const lenStr = n => n === 1 ? '' : String(n);
+// Lengths (in 1/24-beat units) written without a tie: whole, dotted half, half, dotted quarter, quarter,
+// dotted eighth, eighth, dotted sixteenth, sixteenth, 32nd.
+const PLAIN_UNITS = [96, 72, 48, 36, 24, 18, 12, 9, 6, 3];
+const gcd = (a, b) => b ? gcd(b, a % b) : a;
+// ABC length suffix for `units` when the unit note length L is `lUnits` long: 2, /, /4, 3/2 …
+function lenStr(units, lUnits) {
+  const d = gcd(units, lUnits), n = units / d, m = lUnits / d;
+  if (m === 1) return n === 1 ? '' : String(n);
+  if (n === 1) return m === 2 ? '/' : '/' + m;
+  return n + '/' + m;
+}
 
-function toAbc(qnotes, triplet) {
+function toAbc(qnotes, triplet, st, tempo) {
   if (!qnotes.length) return null;
+  const lUnits = UNITS_PER_BEAT * 4 / Number(st.L); // L:1/16 → 6 units, 1/8 → 12, 1/4 → 24
   const firstBar = Math.floor(qnotes[0].s / UNITS_PER_BAR);
   const lastBar = Math.floor((qnotes[qnotes.length - 1].e - 1) / UNITS_PER_BAR);
   // Timeline of notes and rests covering whole bars.
@@ -508,10 +562,19 @@ function toAbc(qnotes, triplet) {
   const end = (lastBar + 1) * UNITS_PER_BAR;
   if (end > pos) segs.push({ s: pos, e: end, midi: null });
 
-  // Cut points: every bar line, and both edges of every triplet beat.
+  // Cut points: every bar line, and both edges of every triplet span (a beat, or half a beat).
+  // When both halves of a beat are triplet spans, the whole beat is one triplet group.
+  const span = triplet.spanUnits || UNITS_PER_BEAT;
+  const per = UNITS_PER_BEAT / span; // spans per beat: 1 or 2
+  const wholeBeat = k => per === 2 && triplet.has(k - (k % 2)) && triplet.has(k - (k % 2) + 1);
+  const groupOf = u => { const k = Math.floor(u / span); return wholeBeat(k) ? 'b' + Math.floor(u / UNITS_PER_BEAT) : 's' + k; };
+  const groupLen = u => wholeBeat(Math.floor(u / span)) ? UNITS_PER_BEAT : span;
   const cuts = new Set();
   for (let b = firstBar; b <= lastBar + 1; b++) cuts.add(b * UNITS_PER_BAR);
-  for (const beat of triplet) { cuts.add(beat * UNITS_PER_BEAT); cuts.add((beat + 1) * UNITS_PER_BEAT); }
+  for (const k of triplet) {
+    if (wholeBeat(k)) { cuts.add(Math.floor(k / 2) * UNITS_PER_BEAT); cuts.add((Math.floor(k / 2) + 1) * UNITS_PER_BEAT); }
+    else { cuts.add(k * span); cuts.add((k + 1) * span); }
+  }
   const pieces = [];
   for (const seg of segs) {
     let s = seg.s;
@@ -529,27 +592,27 @@ function toAbc(qnotes, triplet) {
     const p = pieces[i];
     const bar = Math.floor(p.s / UNITS_PER_BAR);
     if (bar !== curBar) { flushBar(); curBar = bar; }
-    const beat = Math.floor(p.s / UNITS_PER_BEAT);
-    if (triplet.has(beat) && p.e - p.s < UNITS_PER_BEAT) {
-      // Gather this triplet beat's pieces: (3:2:n, each 1/3 beat written as an eighth.
+    if (triplet.has(Math.floor(p.s / span)) && p.e - p.s < groupLen(p.s)) {
+      // This triplet group's pieces: (3:2:n — three in the time of two, so each is written 3/2 as long.
+      const key = groupOf(p.s);
       const group = [];
-      while (i < pieces.length && Math.floor(pieces[i].s / UNITS_PER_BEAT) === beat) group.push(pieces[i++]);
+      while (i < pieces.length && groupOf(pieces[i].s) === key && triplet.has(Math.floor(pieces[i].s / span))) group.push(pieces[i++]);
       i--;
       let tok = '(3:2:' + group.length;
-      for (const g of group) {
-        const len = lenStr((g.e - g.s) / 4 * 2);
-        tok += (g.midi === null ? 'z' : abcPitch(g.midi, acc)) + len + (g.tie ? '-' : '');
+      for (const gp of group) {
+        const len = lenStr((gp.e - gp.s) * 3 / 2, lUnits);
+        tok += (gp.midi === null ? 'z' : abcPitch(gp.midi, acc)) + len + (gp.tie ? '-' : '');
       }
       barTokens.push(tok);
       continue;
     }
-    // Straight: lengths in sixteenths, split into tied plain lengths where needed.
-    let left = (p.e - p.s) / 3;
+    // Straight: split into plain (untied) lengths where needed.
+    let left = p.e - p.s;
     const parts = [];
-    while (left > 0) { const l = PLAIN_LENGTHS.find(x => x <= left); parts.push(l); left -= l; }
+    while (left > 0) { const l = PLAIN_UNITS.find(x => x <= left) || left; parts.push(l); left -= l; }
     parts.forEach((l, k) => {
-      if (p.midi === null) barTokens.push('z' + lenStr(l));
-      else barTokens.push(abcPitch(p.midi, acc) + lenStr(l) + (k < parts.length - 1 || p.tie ? '-' : ''));
+      if (p.midi === null) barTokens.push('z' + lenStr(l, lUnits));
+      else barTokens.push(abcPitch(p.midi, acc) + lenStr(l, lUnits) + (k < parts.length - 1 || p.tie ? '-' : ''));
     });
   }
   flushBar();
@@ -557,15 +620,25 @@ function toAbc(qnotes, triplet) {
   const lines = [];
   for (let i = 0; i < bars.length; i += 4) lines.push(bars.slice(i, i + 4).join(' | ') + ' |');
   lines[lines.length - 1] = lines[lines.length - 1].replace(/\|$/, '|]');
-  return ['X:1', 'T:Untitled', 'M:4/4', 'L:1/16', 'Q:1/4=' + bpm, 'K:C', ...lines].join('\n');
+  return ['X:1', 'T:Untitled', 'M:4/4', 'L:1/' + st.L, 'Q:1/4=' + tempo, 'K:C', ...lines].join('\n');
+}
+
+// The last recording's pitch data (no audio), kept so changing a setting can redo the notation.
+let lastRec = null;
+
+function convert(rec, st) {
+  const notes = segment(rec.frames, st);
+  log('frames=' + rec.frames.length + ' notes=' + notes.length + ': ' + notes.map(n => n.midi + '@' + ((n.start - rec.t0) / rec.beatDur).toFixed(2) + '-' + ((n.end - rec.t0) / rec.beatDur).toFixed(2)).join(' '));
+  const { qnotes, triplet } = quantize(notes, rec, st);
+  log('quantized (1/24 beat): ' + qnotes.map(n => n.midi + '@' + n.s + '-' + n.e).join(' ') + (triplet.size ? ' triplet beats: ' + [...triplet].join(',') : ''));
+  return toAbc(qnotes, triplet, st, rec.bpm);
 }
 
 function showResult(frames) {
-  const notes = segment(frames);
-  log('frames=' + frames.length + ' notes=' + notes.length + ': ' + notes.map(n => n.midi + '@' + ((n.start - t0) / beatDur).toFixed(2) + '-' + ((n.end - t0) / beatDur).toFixed(2)).join(' '));
-  const { qnotes, triplet } = quantize(notes);
-  log('quantized (1/12 beat): ' + qnotes.map(n => n.midi + '@' + n.s + '-' + n.e).join(' ') + (triplet.size ? ' triplet beats: ' + [...triplet].join(',') : ''));
-  const abc = toAbc(qnotes, triplet);
+  lastRec = { frames, t0, beatDur, bpm };
+  const st = recSettings();
+  log('settings: ' + JSON.stringify(st));
+  const abc = convert(lastRec, st);
   resultEl.style.display = 'block';
   savedEl.textContent = '';
   openSavedBtn.style.display = 'none';
@@ -575,6 +648,7 @@ function showResult(frames) {
   try {
     const m = addMelody(abc, bpm);
     lastSavedId = m.id;
+    lastRec.savedAbc = m.abc;
     savedEl.textContent = 'Saved as “' + m.name + '”';
     abcEl.textContent = m.abc;
     openSavedBtn.style.display = '';
@@ -584,6 +658,76 @@ function showResult(frames) {
     log('save failed: ' + e.message, true);
   }
 }
+
+// Settings changed after a recording: redo its notation and update the saved melody,
+// unless that melody was edited, renamed or deleted since.
+function reconvertLast() {
+  if (!lastRec || !lastSavedId || mode) return;
+  const m = loadMelodies().find(x => x.id === lastSavedId);
+  if (!m || m.abc !== lastRec.savedAbc) { log('settings changed; last recording not redone (melody changed since)'); return; }
+  const abc = convert(lastRec, recSettings());
+  if (!abc) { savedEl.textContent = 'These settings find no notes; “' + m.name + '” was left as it was.'; return; }
+  const updated = setTitle(abc, m.name);
+  updateMelody(m.id, (list, i) => { list[i].abc = updated; });
+  lastRec.savedAbc = updated;
+  abcEl.textContent = updated;
+  savedEl.textContent = 'Saved as “' + m.name + '” · redone with the new settings';
+  log('redid ' + m.id + ' with new settings');
+}
+
+// ---------- Recording settings (remembered on this device) ----------
+
+const REC_KEY = 'voice-score.recordSettings';
+const REC_DEFAULTS = { ignorePauses: false, L: '16', grid: '16', triplets: true, splitCents: 70, minNoteMs: 60 };
+const rsEls = {
+  ignorePauses: document.getElementById('rsPauses'),
+  L: document.getElementById('rsL'),
+  grid: document.getElementById('rsGrid'),
+  triplets: document.getElementById('rsTriplets'),
+  splitCents: document.getElementById('rsSplit'),
+  minNoteMs: document.getElementById('rsMin'),
+};
+function recSettings() {
+  let saved = {};
+  try { saved = JSON.parse(localStorage.getItem(REC_KEY)) || {}; } catch (e) { /* use defaults */ }
+  return { ...REC_DEFAULTS, ...saved };
+}
+function showRecSettings() {
+  const st = recSettings();
+  for (const k in rsEls) {
+    if (rsEls[k].type === 'checkbox') rsEls[k].checked = st[k]; else rsEls[k].value = st[k];
+  }
+  document.getElementById('rsSplitVal').textContent = st.splitCents + ' cents';
+  document.getElementById('rsMinVal').textContent = st.minNoteMs + ' ms';
+  document.getElementById('rsSummary').textContent =
+    'L:1/' + st.L + ' · grid 1/' + st.grid + (st.triplets ? ' + triplets' : '') + (st.ignorePauses ? ' · no pauses' : '');
+}
+function readRecSettings() {
+  const st = {};
+  for (const k in rsEls) st[k] = rsEls[k].type === 'checkbox' ? rsEls[k].checked : rsEls[k].value;
+  st.splitCents = Number(st.splitCents);
+  st.minNoteMs = Number(st.minNoteMs);
+  return st;
+}
+for (const k in rsEls) {
+  rsEls[k].addEventListener('input', () => {
+    document.getElementById('rsSplitVal').textContent = rsEls.splitCents.value + ' cents';
+    document.getElementById('rsMinVal').textContent = rsEls.minNoteMs.value + ' ms';
+  });
+  rsEls[k].addEventListener('change', () => {
+    localStorage.setItem(REC_KEY, JSON.stringify(readRecSettings()));
+    showRecSettings();
+    log('recording settings: ' + JSON.stringify(recSettings()));
+    reconvertLast();
+  });
+}
+document.getElementById('rsReset').addEventListener('click', () => {
+  localStorage.removeItem(REC_KEY);
+  showRecSettings();
+  log('recording settings reset');
+  reconvertLast();
+});
+showRecSettings();
 
 // ---------- Saved melodies (localStorage, this device only) ----------
 
