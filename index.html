@@ -138,13 +138,15 @@ window.addEventListener('unhandledrejection', e => log('UNHANDLED ' + (e.reason 
 
 <section id="view-record" class="view">
 <div id="controls">
-  <label for="bpm">Tempo</label><input id="bpm" type="number" min="30" max="240" value="80"><label>BPM</label>
+  <label for="bpm">Tempo</label><input id="bpm" type="number" min="30" max="240" value="80"><label id="bpmUnit">BPM</label>
   <label class="switch"><input id="metro" type="checkbox"> Metronome</label>
   <button id="rec">Record</button>
 </div>
 <details id="recSettings">
   <summary>Settings <span id="rsSummary"></span></summary>
   <div class="rs">
+    <label class="rsrow"><span>Time signature (M:)<small id="rsMNote">Bar lines, count-in and accented click</small></span>
+      <select id="rsM"><option value="2/4">2/4</option><option value="3/4">3/4</option><option value="4/4">4/4</option><option value="6/8">6/8</option></select></label>
     <label class="rsrow"><span>Ignore pauses<small>Each note lasts until the next one; gaps never become rests</small></span><input id="rsPauses" type="checkbox"></label>
     <label class="rsrow"><span>Unit note length (L:)<small>The length written without a number</small></span>
       <select id="rsL"><option value="4">1/4</option><option value="8">1/8</option><option value="16">1/16</option></select></label>
@@ -158,7 +160,7 @@ window.addEventListener('unhandledrejection', e => log('UNHANDLED ' + (e.reason 
     <button id="rsReset" class="small">Reset to defaults</button>
   </div>
 </details>
-<div id="beatDots"><span></span><span></span><span></span><span></span></div>
+<div id="beatDots"></div>
 <div id="status"></div>
 <div id="freq">–</div>
 <div id="note">–</div>
@@ -242,9 +244,17 @@ window.addEventListener('unhandledrejection', e => log('UNHANDLED ' + (e.reason 
 
 <script>
 const NAMES = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
-const BEATS_PER_BAR = 4;            // M:4/4
+const BEATS_PER_BAR = 4;            // default bar for the beat grid (4/4)
+// Time signatures for recording. beats = metronome clicks per bar; qpb = quarter notes per click
+// (6/8 is felt in two dotted quarters); barQ = quarter notes per bar.
+const METERS = {
+  '2/4': { beats: 2, qpb: 1, barQ: 2 },
+  '3/4': { beats: 3, qpb: 1, barQ: 3 },
+  '4/4': { beats: 4, qpb: 1, barQ: 4 },
+  '6/8': { beats: 2, qpb: 1.5, barQ: 3, compound: true },
+};
+const meterOf = st => METERS[st.M] || METERS['4/4'];
 const UNITS_PER_BEAT = 24;          // 1/24 beat: fits eighths to 32nds (12, 6, 3) and eighth/sixteenth triplets (8, 4)
-const UNITS_PER_BAR = BEATS_PER_BAR * UNITS_PER_BEAT;
 
 const btn = document.getElementById('rec');
 const bpmEl = document.getElementById('bpm');
@@ -334,12 +344,17 @@ function loop() {
 // ---------- Record screen: always listening, recording starts on the next bar ----------
 
 let recT0 = null;   // time of the recording's first downbeat while recording, else null
-const beatDots = [...document.querySelectorAll('#beatDots span')];
+let beatDots = [];
+function drawBeatDots(n) {
+  const box = document.getElementById('beatDots');
+  box.textContent = '';
+  beatDots = Array.from({ length: n }, () => box.appendChild(document.createElement('span')));
+}
 
 function listenFrame(t, hz) {
   // Beat the singer hears now (clicks are scheduled on ctx time), for the dots and the countdown.
   const heard = (ctx.currentTime - (ctx.outputLatency || 0) - t0) / beatDur;
-  const inBar = ((Math.floor(heard) % BEATS_PER_BAR) + BEATS_PER_BAR) % BEATS_PER_BAR;
+  const inBar = ((Math.floor(heard) % beatsPerBar) + beatsPerBar) % beatsPerBar;
   beatDots.forEach((d, k) => { d.classList.toggle('on', k === inBar); d.classList.toggle('down', k === 0); });
 
   if (recT0 !== null) {
@@ -348,10 +363,10 @@ function listenFrame(t, hz) {
     const left = (recT0 - ctx.currentTime + (ctx.outputLatency || 0)) / beatDur; // beats until the heard downbeat
     if (left > 0) {
       // Count-in in time with the clicks: 1 2 3 4, then sing.
-      const n = BEATS_PER_BAR - Math.floor(left - 1e-6);
+      const n = beatsPerBar - Math.floor(left - 1e-6);
       statusEl.textContent = n < 1 ? 'Get ready…' : 'Count-in ' + n;
     }
-    else statusEl.textContent = '● Recording · bar ' + (Math.floor(Math.max(0, beat) / BEATS_PER_BAR) + 1) + ' · beat ' + (Math.floor(Math.max(0, beat)) % BEATS_PER_BAR + 1);
+    else statusEl.textContent = '● Recording · bar ' + (Math.floor(Math.max(0, beat) / beatsPerBar) + 1) + ' · beat ' + (Math.floor(Math.max(0, beat)) % beatsPerBar + 1);
   } else if (ctx.state !== 'running') {
     statusEl.textContent = 'Tap anywhere to start listening';
   } else {
@@ -378,14 +393,15 @@ async function start(m) {
   bpm = Math.max(30, Math.min(240, Number(field.value) || 80));
   field.value = bpm;
   beatDur = 60 / bpm;
-  beatsPerBar = m === 'train' ? training.beatsPerBar : BEATS_PER_BAR;
+  beatsPerBar = m === 'train' ? training.beatsPerBar : meterOf(recSettings()).beats;
+  if (m !== 'train') drawBeatDots(beatsPerBar);
   // Create and resume the AudioContext inside the tap, before any await,
   // otherwise iOS Safari leaves it suspended and the analyser only sees silence.
   const c = new (window.AudioContext || window.webkitAudioContext)();
   ctx = c;
   log('AudioContext created, state=' + c.state + ' sampleRate=' + c.sampleRate);
   c.onstatechange = () => log('AudioContext state -> ' + c.state);
-  const resumed = c.resume();
+  const resumed = c.resume().catch(() => {}); // fails harmlessly if startup is abandoned and the context closed
   log('getUserMedia…');
   // Phone voice processing (noise suppression, auto gain) can mute or distort singing.
   stream = await navigator.mediaDevices.getUserMedia({
@@ -433,8 +449,8 @@ async function start(m) {
 // Record tapped while listening: start on the next downbeat, at least one beat away.
 function beginRecording() {
   const now = (ctx.currentTime - t0) / beatDur;
-  let k = Math.ceil(now / BEATS_PER_BAR) * BEATS_PER_BAR;
-  if (k - now < 1) k += BEATS_PER_BAR;
+  let k = Math.ceil(now / beatsPerBar) * beatsPerBar;
+  if (k - now < 1) k += beatsPerBar;
   recT0 = t0 + k * beatDur;
   frames = [];
   resultEl.style.display = 'none';
@@ -571,7 +587,7 @@ function quantize(notes, rec, st) {
   for (const n of notes) { events.push(toBeat(n.start)); events.push(toBeat(n.end)); }
   const triplet = new Set();
   triplet.spanUnits = spanUnits;
-  if (st.triplets) {
+  if (st.triplets && !meterOf(st).compound) { // 6/8 already divides the beat in three
     const bySpan = new Map();
     for (const x of events) {
       const b = spanOf(x);
@@ -636,8 +652,12 @@ function lenStr(units, lUnits) {
   return n + '/' + m;
 }
 
-function toAbc(qnotes, triplet, st, tempo) {
+// Tempo for the Q: field, in the meter's beat (quarter, or dotted quarter in 6/8), from the quarter-note duration.
+const tempoFor = (st, qDur) => Math.round(60 / (qDur * meterOf(st).qpb));
+
+function toAbc(qnotes, triplet, st, qDur) {
   if (!qnotes.length) return null;
+  const UNITS_PER_BAR = UNITS_PER_BEAT * meterOf(st).barQ;
   const lUnits = UNITS_PER_BEAT * 4 / Number(st.L); // L:1/16 → 6 units, 1/8 → 12, 1/4 → 24
   const firstBar = Math.floor(qnotes[0].s / UNITS_PER_BAR);
   const lastBar = Math.floor((qnotes[qnotes.length - 1].e - 1) / UNITS_PER_BAR);
@@ -710,7 +730,8 @@ function toAbc(qnotes, triplet, st, tempo) {
   const lines = [];
   for (let i = 0; i < bars.length; i += 4) lines.push(bars.slice(i, i + 4).join(' | ') + ' |');
   lines[lines.length - 1] = lines[lines.length - 1].replace(/\|$/, '|]');
-  return ['X:1', 'T:Untitled', 'M:4/4', 'L:1/' + st.L, 'Q:1/4=' + tempo, 'K:C', ...lines].join('\n');
+  const q = (meterOf(st).compound ? 'Q:3/8=' : 'Q:1/4=') + tempoFor(st, qDur);
+  return ['X:1', 'T:Untitled', 'M:' + st.M, 'L:1/' + st.L, q, 'K:C', ...lines].join('\n');
 }
 
 // The last recording's pitch data (no audio), kept so changing a setting can redo the notation.
@@ -721,11 +742,12 @@ function convert(rec, st) {
   log('frames=' + rec.frames.length + ' notes=' + notes.length + ': ' + notes.map(n => n.midi + '@' + ((n.start - rec.t0) / rec.beatDur).toFixed(2) + '-' + ((n.end - rec.t0) / rec.beatDur).toFixed(2)).join(' '));
   const { qnotes, triplet } = quantize(notes, rec, st);
   log('quantized (1/24 beat): ' + qnotes.map(n => n.midi + '@' + n.s + '-' + n.e).join(' ') + (triplet.size ? ' triplet beats: ' + [...triplet].join(',') : ''));
-  return toAbc(qnotes, triplet, st, rec.bpm);
+  return toAbc(qnotes, triplet, st, rec.beatDur);
 }
 
+// rec.beatDur is the length of a quarter note in seconds (a click is a dotted quarter in 6/8).
 function showResult(frames, recStart = t0) {
-  lastRec = { frames, t0: recStart, beatDur, bpm };
+  lastRec = { frames, t0: recStart, beatDur: beatDur / meterOf(recSettings()).qpb, bpm };
   const st = recSettings();
   log('settings: ' + JSON.stringify(st));
   const abc = convert(lastRec, st);
@@ -758,7 +780,8 @@ function reconvertLast() {
   const abc = convert(lastRec, recSettings());
   if (!abc) { savedEl.textContent = 'These settings find no notes; “' + m.name + '” was left as it was.'; return; }
   const updated = setTitle(abc, m.name);
-  updateMelody(m.id, (list, i) => { list[i].abc = updated; });
+  const st = recSettings();
+  updateMelody(m.id, (list, i) => { list[i].abc = updated; list[i].bpm = tempoFor(st, lastRec.beatDur); });
   lastRec.savedAbc = updated;
   abcEl.textContent = updated;
   savedEl.textContent = 'Saved as “' + m.name + '” · redone with the new settings';
@@ -768,8 +791,9 @@ function reconvertLast() {
 // ---------- Recording settings (remembered on this device) ----------
 
 const REC_KEY = 'voice-score.recordSettings';
-const REC_DEFAULTS = { ignorePauses: false, L: '16', grid: '16', triplets: true, splitCents: 70, minNoteMs: 60 };
+const REC_DEFAULTS = { M: '4/4', ignorePauses: false, L: '16', grid: '16', triplets: true, splitCents: 70, minNoteMs: 60 };
 const rsEls = {
+  M: document.getElementById('rsM'),
   ignorePauses: document.getElementById('rsPauses'),
   L: document.getElementById('rsL'),
   grid: document.getElementById('rsGrid'),
@@ -789,8 +813,12 @@ function showRecSettings() {
   }
   document.getElementById('rsSplitVal').textContent = st.splitCents + ' cents';
   document.getElementById('rsMinVal').textContent = st.minNoteMs + ' ms';
+  const compound = meterOf(st).compound;
+  rsEls.triplets.disabled = compound;
+  document.getElementById('bpmUnit').textContent = compound ? 'BPM ♩.' : 'BPM';
+  document.getElementById('bpmUnit').title = compound ? 'In 6/8 the tempo counts dotted quarters (two per bar)' : 'Quarter notes per minute';
   document.getElementById('rsSummary').textContent =
-    'L:1/' + st.L + ' · grid 1/' + st.grid + (st.triplets ? ' + triplets' : '') + (st.ignorePauses ? ' · no pauses' : '');
+    st.M + ' · L:1/' + st.L + ' · grid 1/' + st.grid + (st.triplets && !compound ? ' + triplets' : '') + (st.ignorePauses ? ' · no pauses' : '');
 }
 function readRecSettings() {
   const st = {};
@@ -808,13 +836,25 @@ for (const k in rsEls) {
     localStorage.setItem(REC_KEY, JSON.stringify(readRecSettings()));
     showRecSettings();
     log('recording settings: ' + JSON.stringify(recSettings()));
+    applyMeter();
     reconvertLast();
   });
+}
+// Meter changed while listening: restart the beat grid with the new bar.
+function applyMeter() {
+  if (mode !== 'listen' || listenStarting || recT0 !== null) return;
+  const b = meterOf(recSettings()).beats;
+  if (b === beatsPerBar) return;
+  beatsPerBar = b;
+  drawBeatDots(b);
+  t0 = ctx.currentTime + 0.1; nextClickBeat = 0;
+  log('meter ' + recSettings().M + ', ' + b + ' clicks per bar');
 }
 document.getElementById('rsReset').addEventListener('click', () => {
   localStorage.removeItem(REC_KEY);
   showRecSettings();
   log('recording settings reset');
+  applyMeter();
   reconvertLast();
 });
 showRecSettings();
@@ -1038,7 +1078,12 @@ function parseAbc(abc) {
   // Drop trailing rests: the session ends with the last note.
   while (events.length && events[events.length - 1].midi === null) events.pop();
   const last = events[events.length - 1];
-  return { events, bodyStart, totalBeats: last.start + last.dur, beatsPerBar: Math.max(2, Math.round(barBeats)) };
+  // Compound meters (6/8, 9/8, 12/8) are counted in dotted quarters, like the recorder's metronome.
+  const mr = M && /^(\d+)\/8$/.exec(M);
+  const compound = mr && [6, 9, 12].includes(Number(mr[1]));
+  if (compound) for (const e of events) { e.start /= 1.5; e.dur /= 1.5; }
+  const total = last.start + last.dur;
+  return { events, bodyStart, totalBeats: total, beatsPerBar: compound ? Number(mr[1]) / 3 : Math.max(2, Math.round(barBeats)) };
 }
 
 const midiName = m => NAMES[((m % 12) + 12) % 12] + (Math.floor(m / 12) - 1);
