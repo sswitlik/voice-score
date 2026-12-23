@@ -46,6 +46,22 @@
   #dDirty { color: #fc6; font-size: 0.85rem; margin: 0 0 8px; }
   [hidden] { display: none !important; }
   .small.primary { background: #2e7d32; }
+  #train { max-width: 600px; margin: 0 auto; }
+  #train h2 { margin: 8px 0 2px; }
+  #tControls { display: flex; gap: 8px; justify-content: center; align-items: center; flex-wrap: wrap; margin-top: 14px; }
+  #tBpm { width: 4.5em; font-size: 1.1rem; padding: 8px; border-radius: 8px; border: 1px solid #444; background: #222; color: #eee; text-align: center; }
+  #tStatus { color: #fc6; min-height: 1.4em; margin-top: 12px; font-size: 1.2rem; }
+  #tTarget { font-size: 2.6rem; margin-top: 6px; }
+  #tTarget small, #tYou small { font-size: 0.9rem; color: #888; display: block; }
+  #tYou { font-size: 1.4rem; color: #9ad; margin-top: 6px; min-height: 1.4em; }
+  #tBar { position: relative; height: 14px; max-width: 420px; margin: 14px auto; background: #333; border-radius: 7px; }
+  #tNeedle { position: absolute; top: 0; left: 50%; width: 4px; height: 100%; background: #6f6; border-radius: 2px; transition: left 0.08s; }
+  #tNeedle.off { background: #f55; }
+  #tAbc { text-align: left; background: #1b1b1b; border: 1px solid #333; border-radius: 6px; padding: 10px; font: 15px/1.7 ui-monospace, Menlo, monospace; white-space: pre-wrap; word-break: break-word; max-height: 40vh; overflow-y: auto; }
+  #tAbc .n { border-radius: 3px; transition: background 0.05s; }
+  #tAbc .n.done { color: #777; }
+  #tAbc .n.cur { background: #c0392b; color: #fff; }
+  #tError { color: #f77; }
   #abc, #dAbc { background: #1b1b1b; border: 1px solid #333; border-radius: 6px; padding: 10px; font: 15px/1.5 ui-monospace, Menlo, monospace; white-space: pre-wrap; word-break: break-word; margin: 0 0 8px; }
   .small { font-size: 0.85rem; padding: 6px 14px; background: #333; }
   #version { color: #666; font-size: 0.8rem; margin-top: 14px; }
@@ -115,10 +131,30 @@ window.addEventListener('unhandledrejection', e => log('UNHANDLED ' + (e.reason 
       <button id="dRevert" class="small">Revert</button>
     </div>
     <div class="actions" style="margin-top:8px">
+      <button id="dTrain" class="small primary">Train</button>
       <button id="dCopy" class="small">Copy ABC</button>
       <button id="dRename" class="small">Rename</button>
       <button id="dDelete" class="small danger">Delete</button>
     </div>
+  </div>
+</section>
+
+<section id="view-train" class="view">
+  <div id="train">
+    <h2 id="tName"></h2>
+    <div id="tLast" class="meta"></div>
+    <div id="tControls">
+      <button id="tSlower" class="small">−5</button>
+      <input id="tBpm" type="number" min="30" max="240"><span class="meta">BPM</span>
+      <button id="tFaster" class="small">+5</button>
+      <button id="tStart">Start</button>
+    </div>
+    <div id="tStatus"></div>
+    <div id="tTarget"><small>Target</small><span id="tTargetNote">–</span></div>
+    <div id="tYou"><small>You</small><span id="tYouNote">–</span></div>
+    <div id="tBar"><div id="tNeedle"></div></div>
+    <p id="tError"></p>
+    <pre id="tAbc"></pre>
   </div>
 </section>
 
@@ -147,6 +183,8 @@ const abcEl = document.getElementById('abc');
 
 let ctx, stream, source, analyser, buf, rafId, lastRms = 0;
 let bpm, beatDur, t0, latency, frames, metroTimer, nextClickBeat;
+let mode = null;                    // 'record' | 'train' while the mic is open
+let beatsPerBar = BEATS_PER_BAR;    // for the count-in and the accented click
 
 // ---------- Pitch detection ----------
 
@@ -196,10 +234,10 @@ function click(time, accent) {
   osc.stop(time + 0.04);
 }
 
-// Look-ahead scheduler. Beat -4..-1 is the count-in bar; beat 0 is where the melody starts.
+// Look-ahead scheduler. Beats -beatsPerBar..-1 are the count-in bar; beat 0 is where the melody starts.
 function scheduleClicks() {
   while (t0 + nextClickBeat * beatDur < ctx.currentTime + 0.15) {
-    click(t0 + nextClickBeat * beatDur, ((nextClickBeat % BEATS_PER_BAR) + BEATS_PER_BAR) % BEATS_PER_BAR === 0);
+    click(t0 + nextClickBeat * beatDur, ((nextClickBeat % beatsPerBar) + beatsPerBar) % beatsPerBar === 0);
     nextClickBeat++;
   }
 }
@@ -212,9 +250,16 @@ function loop() {
   // Time the sound was sung, aligned with the clicks the singer heard.
   const t = ctx.currentTime - buf.length / ctx.sampleRate / 2 - latency;
   const beat = (t - t0) / beatDur;
+  if (mode === 'train') trainFrame(beat, hz);
+  else recordFrame(t, beat, hz);
+  if (ctx) rafId = requestAnimationFrame(loop);
+}
+
+function recordFrame(t, beat, hz) {
   if (beat >= 0) frames.push({ t, m: hz > 0 ? hzToMidi(hz) : null });
 
-  if (beat < 0) statusEl.textContent = 'Count-in ' + Math.min(BEATS_PER_BAR, Math.floor(beat + BEATS_PER_BAR) + 1);
+  if (beat < -BEATS_PER_BAR) statusEl.textContent = 'Get ready…';
+  else if (beat < 0) statusEl.textContent = 'Count-in ' + (Math.floor(beat + BEATS_PER_BAR) + 1);
   else statusEl.textContent = 'Bar ' + (Math.floor(beat / BEATS_PER_BAR) + 1) + ' · beat ' + (Math.floor(beat) % BEATS_PER_BAR + 1);
 
   if (hz > 0) {
@@ -228,14 +273,16 @@ function loop() {
     noteEl.textContent = '–';
     centsEl.textContent = 'Listening… mic level ' + Math.round(lastRms * 1000);
   }
-  rafId = requestAnimationFrame(loop);
 }
 
-async function start() {
-  log('start()');
-  bpm = Math.max(30, Math.min(240, Number(bpmEl.value) || 80));
-  bpmEl.value = bpm;
+async function start(m) {
+  log('start(' + m + ')');
+  mode = m;
+  const field = m === 'train' ? tBpmEl : bpmEl;
+  bpm = Math.max(30, Math.min(240, Number(field.value) || 80));
+  field.value = bpm;
   beatDur = 60 / bpm;
+  beatsPerBar = m === 'train' ? training.beatsPerBar : BEATS_PER_BAR;
   // Create and resume the AudioContext inside the tap, before any await,
   // otherwise iOS Safari leaves it suspended and the analyser only sees silence.
   const c = new (window.AudioContext || window.webkitAudioContext)();
@@ -270,14 +317,17 @@ async function start() {
   log('analyser connected; bpm=' + bpm + ' latency=' + latency.toFixed(3) + 's (out=' + (c.outputLatency || 0).toFixed(3) + ' base=' + (c.baseLatency || 0).toFixed(3) + ' in=' + inLatency.toFixed(3) + ')');
 
   frames = [];
-  t0 = c.currentTime + 0.3 + BEATS_PER_BAR * beatDur; // one count-in bar
-  nextClickBeat = -BEATS_PER_BAR;
+  t0 = c.currentTime + 0.3 + beatsPerBar * beatDur; // one count-in bar
+  nextClickBeat = -beatsPerBar;
   scheduleClicks();
   metroTimer = setInterval(scheduleClicks, 25);
 
-  resultEl.style.display = 'none';
-  btn.textContent = 'Stop';
-  btn.classList.add('recording');
+  if (m === 'train') trainStarted();
+  else {
+    resultEl.style.display = 'none';
+    btn.textContent = 'Stop';
+    btn.classList.add('recording');
+  }
   loop();
 }
 
@@ -289,6 +339,9 @@ function stop() {
   if (ctx) ctx.close();
   ctx = null;
   stream = null;
+  const m = mode;
+  mode = null;
+  if (m === 'train') { trainStopped(); return; }
   btn.textContent = 'Record';
   btn.classList.remove('recording');
   statusEl.textContent = '';
@@ -602,7 +655,263 @@ document.getElementById('dDelete').addEventListener('click', () => {
   log('deleted ' + currentId);
   location.hash = '#/melodies';
 });
+document.getElementById('dTrain').addEventListener('click', () => { location.hash = '#/train/' + currentId; });
 openSavedBtn.addEventListener('click', () => { if (lastSavedId) location.hash = '#/melody/' + lastSavedId; });
+
+// ---------- ABC -> notes (for training; K:C only) ----------
+
+// Reads the tune body into timed notes: {start, dur (quarter-note beats), midi|null, ranges: [[from, to]] in the text}.
+function parseAbc(abc) {
+  const fail = msg => ({ error: msg });
+  const field = k => { const r = new RegExp('^' + k + ':\\s*(.*)$', 'm').exec(abc); return r ? r[1].replace(/%.*/, '').trim() : null; };
+  const isC = k => !k || /^(C|Cmaj|Cmajor|C major|Cion|none)$/i.test(k.trim());
+
+  let unit = 1 / 8;
+  const L = field('L');
+  if (L) { const r = /^(\d+)\/(\d+)$/.exec(L); if (!r) return fail('Cannot read L:' + L); unit = r[1] / r[2]; }
+  let barBeats = 4;
+  const M = field('M');
+  if (M && M !== 'none') {
+    if (M === 'C') barBeats = 4;
+    else if (M === 'C|') barBeats = 2;
+    else { const r = /^(\d+)\/(\d+)$/.exec(M); if (!r) return fail('Cannot read M:' + M); barBeats = r[1] * 4 / r[2]; }
+  }
+  const kLine = /^K:.*$/m.exec(abc);
+  if (kLine && !isC(field('K'))) return fail('Training only supports K:C for now. This tune has K:' + field('K') + '.');
+  let i = kLine ? kLine.index + kLine[0].length + 1 : 0;
+  const bodyStart = Math.min(i, abc.length);
+
+  const LETTER = { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 };
+  const ACC = { '^^': 2, '^': 1, '=': 0, '_': -1, '__': -2 };
+  const events = [];
+  let pos = 0, barAcc = {}, tuplet = null, broken = null, lastNote = null;
+  const lenOf = (num, slashes, den) => {
+    let n = num ? Number(num) : 1;
+    if (slashes) n /= den ? Number(den) : Math.pow(2, slashes.length);
+    return n * unit * 4;
+  };
+  const push = (midi, dur, from, to) => {
+    if (tuplet) { dur *= tuplet.q / tuplet.p; if (--tuplet.r === 0) tuplet = null; }
+    if (broken) { dur *= broken; broken = null; }
+    if (midi !== null && lastNote && lastNote.tie && lastNote.midi === midi) { // tied: one longer note
+      lastNote.dur += dur; lastNote.ranges.push([from, to]); lastNote.tie = false;
+    } else {
+      const ev = { start: pos, dur, midi, ranges: [[from, to]], tie: false };
+      events.push(ev);
+      lastNote = ev;
+    }
+    pos += dur;
+  };
+
+  while (i < abc.length) {
+    const ch = abc[i];
+    const lineStart = i === 0 || abc[i - 1] === '\n';
+    if (lineStart && /^[A-Za-z]:/.test(abc.slice(i, i + 2))) { // header or field line inside the tune
+      const end = abc.indexOf('\n', i);
+      const line = abc.slice(i, end < 0 ? abc.length : end);
+      if (/^K:/.test(line) && !isC(line.slice(2).replace(/%.*/, ''))) return fail('Training only supports K:C for now (key change found).');
+      i = end < 0 ? abc.length : end + 1; continue;
+    }
+    if (ch === '%') { const end = abc.indexOf('\n', i); i = end < 0 ? abc.length : end; continue; }
+    if (ch === '"' || ch === '!' || ch === '+') { const end = abc.indexOf(ch, i + 1); i = end < 0 ? abc.length : end + 1; continue; }
+    if (ch === '[' && /^\[[A-Za-z]:/.test(abc.slice(i, i + 3))) { // inline field
+      const end = abc.indexOf(']', i);
+      const f = abc.slice(i + 1, end < 0 ? abc.length : end);
+      if (/^K:/.test(f) && !isC(f.slice(2))) return fail('Training only supports K:C for now (key change found).');
+      if (/^L:/.test(f)) { const r = /^L:\s*(\d+)\/(\d+)/.exec(f); if (r) unit = r[1] / r[2]; }
+      i = end < 0 ? abc.length : end + 1; continue;
+    }
+    if (ch === '[' && /^\[[\^_=A-Ga-gzx]/.test(abc.slice(i, i + 2))) return fail('Chords ([CEG]) are not supported in training.');
+    if (ch === '|') { barAcc = {}; i++; continue; }
+    if (ch === '-') { if (lastNote && lastNote.midi !== null) lastNote.tie = true; i++; continue; }
+    if (ch === '>' || ch === '<') {
+      if (lastNote) { const f = ch === '>' ? 1.5 : 0.5; pos += lastNote.dur * (f - 1); lastNote.dur *= f; broken = ch === '>' ? 0.5 : 1.5; }
+      i++; continue;
+    }
+    if (ch === '(') {
+      const r = /^\((\d)(?::(\d*))?(?::(\d*))?/.exec(abc.slice(i));
+      if (r) {
+        const p = Number(r[1]);
+        const q = r[2] ? Number(r[2]) : ({ 2: 3, 3: 2, 4: 3, 6: 2, 8: 3 }[p] || 2);
+        tuplet = { p, q, r: r[3] ? Number(r[3]) : p };
+        i += r[0].length; continue;
+      }
+      i++; continue;
+    }
+    let r = /^(\^\^|\^|__|_|=)?([A-Ga-g])([,']*)(\d*)(\/*)(\d*)/.exec(abc.slice(i, i + 20));
+    if (r) {
+      const [all, acc, letter, oct, num, sl, den] = r;
+      let octave = letter === letter.toLowerCase() ? 5 : 4;
+      for (const o of oct) octave += o === "'" ? 1 : -1;
+      const key = letter.toUpperCase() + octave;
+      if (acc !== undefined) barAcc[key] = ACC[acc];
+      const midi = 12 * (octave + 1) + LETTER[letter.toUpperCase()] + (barAcc[key] || 0);
+      push(midi, lenOf(num, sl, den), i, i + all.length);
+      i += all.length; continue;
+    }
+    r = /^([zx])(\d*)(\/*)(\d*)/.exec(abc.slice(i, i + 12));
+    if (r) { push(null, lenOf(r[2], r[3], r[4]), i, i + r[0].length); lastNote = null; i += r[0].length; continue; }
+    r = /^Z(\d*)/.exec(abc.slice(i, i + 6));
+    if (r) { push(null, (r[1] ? Number(r[1]) : 1) * barBeats, i, i + r[0].length); lastNote = null; i += r[0].length; continue; }
+    i++;
+  }
+  if (!events.some(e => e.midi !== null)) return fail('No notes found in the notation.');
+  // Drop trailing rests: the session ends with the last note.
+  while (events.length && events[events.length - 1].midi === null) events.pop();
+  const last = events[events.length - 1];
+  return { events, bodyStart, totalBeats: last.start + last.dur, beatsPerBar: Math.max(2, Math.round(barBeats)) };
+}
+
+const midiName = m => NAMES[((m % 12) + 12) % 12] + (Math.floor(m / 12) - 1);
+
+// ---------- Training ----------
+
+const tBpmEl = document.getElementById('tBpm');
+const tStartBtn = document.getElementById('tStart');
+const tStatusEl = document.getElementById('tStatus');
+const tTargetEl = document.getElementById('tTargetNote');
+const tYouEl = document.getElementById('tYouNote');
+const tNeedle = document.getElementById('tNeedle');
+const tAbcEl = document.getElementById('tAbc');
+const tErrorEl = document.getElementById('tError');
+let training = null; // { id, events, totalBeats, beatsPerBar, spans, cur, completed }
+
+function renderTrain(id) {
+  const m = loadMelodies().find(x => x.id === id);
+  if (!m) { location.hash = '#/melodies'; return; }
+  if (training && training.id === id && mode === 'train') return;
+  document.getElementById('tName').textContent = m.name;
+  document.getElementById('tLast').textContent = m.lastTrained
+    ? 'Last session: ' + fmtDate(m.lastTrained) + ' at ' + m.trainBpm + ' BPM'
+    : 'First session';
+  tBpmEl.value = m.trainBpm || m.bpm || 80;
+  resetTrainDisplay();
+  const parsed = parseAbc(m.abc);
+  tErrorEl.textContent = parsed.error || '';
+  tStartBtn.disabled = !!parsed.error;
+  if (parsed.error) { training = null; tAbcEl.textContent = m.abc; log('train: ' + parsed.error, true); return; }
+  training = { id, ...parsed, cur: -1, completed: false };
+  // Tune lines (header left out) with a span around every note and rest, so the current one can be highlighted.
+  const marks = [];
+  parsed.events.forEach((ev, k) => ev.ranges.forEach(([a, b]) => marks.push([a, b, k])));
+  marks.sort((x, y) => x[0] - y[0]);
+  tAbcEl.textContent = '';
+  let p = parsed.bodyStart;
+  training.spans = parsed.events.map(() => []);
+  for (const [a, b, k] of marks) {
+    tAbcEl.appendChild(document.createTextNode(m.abc.slice(p, a)));
+    const span = document.createElement('span');
+    span.className = 'n';
+    span.textContent = m.abc.slice(a, b);
+    tAbcEl.appendChild(span);
+    training.spans[k].push(span);
+    p = b;
+  }
+  tAbcEl.appendChild(document.createTextNode(m.abc.slice(p)));
+  log('train: ' + parsed.events.length + ' events, ' + parsed.totalBeats.toFixed(2) + ' beats, ' + parsed.beatsPerBar + ' beats/bar');
+}
+
+function resetTrainDisplay() {
+  tStatusEl.textContent = '';
+  tTargetEl.textContent = '–';
+  tYouEl.textContent = '–';
+  tNeedle.style.left = '50%';
+  tNeedle.classList.remove('off');
+  tStartBtn.textContent = 'Start';
+  tStartBtn.classList.remove('recording');
+  if (training) for (const list of training.spans || []) for (const s of list) s.classList.remove('cur', 'done');
+}
+
+function setCurrent(k) {
+  if (k === training.cur) return;
+  if (training.cur >= 0) for (const s of training.spans[training.cur]) { s.classList.remove('cur'); s.classList.add('done'); }
+  training.cur = k;
+  if (k >= 0 && k < training.events.length) {
+    for (const s of training.spans[k]) s.classList.add('cur');
+    const s = training.spans[k][0];
+    if (s) {
+      const box = tAbcEl.getBoundingClientRect(), r = s.getBoundingClientRect();
+      if (r.top < box.top || r.bottom > box.bottom) tAbcEl.scrollTop += r.top - box.top - box.height / 3;
+    }
+    const ev = training.events[k];
+    tTargetEl.textContent = ev.midi === null ? 'rest' : midiName(ev.midi);
+  }
+}
+
+function trainFrame(beat, hz) {
+  const t = training;
+  if (beat < 0) {
+    tStatusEl.textContent = beat < -t.beatsPerBar ? 'Get ready…' : 'Count-in ' + (Math.floor(beat + t.beatsPerBar) + 1);
+    if (t.cur < 0 && t.events[0].midi !== null) tTargetEl.textContent = midiName(t.events[0].midi);
+  } else {
+    tStatusEl.textContent = 'Bar ' + (Math.floor(beat / t.beatsPerBar) + 1) + ' · beat ' + (Math.floor(beat) % t.beatsPerBar + 1);
+    let k = t.cur < 0 ? 0 : t.cur;
+    while (k < t.events.length - 1 && beat >= t.events[k].start + t.events[k].dur) k++;
+    setCurrent(k);
+  }
+  const ev = t.events[Math.max(0, t.cur)];
+  if (hz > 0) {
+    const sung = hzToMidi(hz);
+    if (beat >= 0 && ev.midi !== null) ev.sung.push(sung);
+    if (ev.midi === null) {
+      tYouEl.textContent = describe(hz).name;
+      tNeedle.style.left = '50%';
+    } else {
+      const cents = Math.round((sung - ev.midi) * 100);
+      const near = Math.abs(cents) <= 600;
+      tYouEl.textContent = describe(hz).name + (near ? '  ' + (cents >= 0 ? '+' : '') + cents + '¢' : '');
+      tNeedle.style.left = (50 + Math.max(-50, Math.min(50, cents / 2))) + '%'; // bar edge = 100 cents
+      tNeedle.classList.toggle('off', Math.abs(cents) > 50);
+    }
+  } else {
+    tYouEl.textContent = '–';
+  }
+  if (beat >= t.totalBeats + 0.25) { t.completed = true; stop(); }
+}
+
+function trainStarted() {
+  for (const ev of training.events) ev.sung = [];
+  training.cur = -1;
+  training.completed = false;
+  for (const list of training.spans) for (const s of list) s.classList.remove('cur', 'done');
+  tStartBtn.textContent = 'Stop';
+  tStartBtn.classList.add('recording');
+  tBpmEl.disabled = true;
+  updateMelody(training.id, (list, i) => { list[i].trainBpm = bpm; });
+  log('train start ' + training.id + ' at ' + bpm + ' BPM');
+}
+
+function trainStopped() {
+  const t = training;
+  tBpmEl.disabled = false;
+  resetTrainDisplay();
+  if (!t) return;
+  if (t.completed) {
+    updateMelody(t.id, (list, i) => { list[i].lastTrained = new Date().toISOString(); list[i].trainBpm = bpm; });
+    tStatusEl.textContent = 'Done';
+    // Per-note summary for the log (scoring comes in step 5).
+    log('train done: ' + t.events.filter(e => e.midi !== null).map(e =>
+      midiName(e.midi) + (e.sung.length ? ' ' + ((median(e.sung) - e.midi) * 100 >= 0 ? '+' : '') + Math.round((median(e.sung) - e.midi) * 100) + 'c' : ' (silent)')).join(', '));
+    const m = loadMelodies().find(x => x.id === t.id);
+    if (m) document.getElementById('tLast').textContent = 'Last session: ' + fmtDate(m.lastTrained) + ' at ' + m.trainBpm + ' BPM';
+  } else {
+    tStatusEl.textContent = 'Stopped';
+    log('train stopped early');
+  }
+}
+
+tStartBtn.addEventListener('click', () => {
+  if (!training) return;
+  if (ctx) { stop(); return; }
+  start('train').catch(err => {
+    log('start failed: ' + err.name + ': ' + err.message, true);
+    stop();
+    tErrorEl.textContent = 'Microphone error: ' + err.message;
+  });
+});
+const nudgeBpm = d => { if (!ctx) tBpmEl.value = Math.max(30, Math.min(240, (Number(tBpmEl.value) || 80) + d)); };
+document.getElementById('tSlower').addEventListener('click', () => nudgeBpm(-5));
+document.getElementById('tFaster').addEventListener('click', () => nudgeBpm(5));
 
 // ---------- Views (hash routing, so the phone's Back button works) ----------
 
@@ -618,16 +927,17 @@ function route() {
   lastHash = h;
   let view = 'record';
   if (h.startsWith('#/melody/')) { view = 'melody'; renderDetail(decodeURIComponent(h.slice(9))); }
+  else if (h.startsWith('#/train/')) { view = 'train'; renderTrain(decodeURIComponent(h.slice(8))); }
   else if (h === '#/melodies') { view = 'melodies'; renderList(); }
-  if (view !== 'record' && ctx) stop(); // leaving the recorder ends a recording
+  if (ctx && view !== mode) stop(); // leaving the recorder or the training screen ends it
   for (const v of document.querySelectorAll('.view')) v.classList.toggle('active', v.id === 'view-' + view);
-  for (const a of document.querySelectorAll('nav a')) a.classList.toggle('active', a.dataset.view === (view === 'melody' ? 'melodies' : view));
+  for (const a of document.querySelectorAll('nav a')) a.classList.toggle('active', a.dataset.view === (view === 'melody' || view === 'train' ? 'melodies' : view));
 }
 window.addEventListener('hashchange', route);
 
 btn.addEventListener('click', () => {
   log('tap Record/Stop (ctx ' + (ctx ? 'set' : 'null') + ')');
-  if (ctx) stop(); else start().catch(err => {
+  if (ctx) stop(); else start('record').catch(err => {
     log('start failed: ' + err.name + ': ' + err.message, true);
     stop();
     centsEl.textContent = 'Microphone error: ' + err.message;
