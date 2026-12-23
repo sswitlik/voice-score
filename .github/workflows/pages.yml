@@ -27,9 +27,15 @@ jobs:
           mkdir _site
           VERSION="$(git rev-parse --short HEAD) $(date -u '+%Y-%m-%d %H:%M') UTC"
           sed "s/__VERSION__/$VERSION/" index.html > _site/index.html
+          sed "s/__VERSION__/$VERSION/" sw.js > _site/sw.js
+          cp manifest.webmanifest icon.svg icon-192.png icon-512.png _site/
       - uses: actions/configure-pages@v5
+      # Name the artifact per attempt, so "Re-run jobs" doesn't find two with the same name.
       - uses: actions/upload-pages-artifact@v3
         with:
           path: _site
+          name: github-pages-${{ github.run_attempt }}
       - id: deployment
         uses: actions/deploy-pages@v4
+        with:
+          artifact_name: github-pages-${{ github.run_attempt }}
