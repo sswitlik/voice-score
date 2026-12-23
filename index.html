@@ -62,6 +62,13 @@
   #tAbc .n.done { color: #777; }
   #tAbc .n.cur { background: #c0392b; color: #fff; }
   #tError { color: #f77; }
+  #tMixBox { margin: 14px auto 0; max-width: 360px; color: #aaa; font-size: 0.85rem; }
+  #tMixRow { display: flex; align-items: center; gap: 8px; margin-top: 4px; }
+  #tMix { flex: 1; min-width: 0; accent-color: #9ad; }
+  #tMixVal { color: #eee; font-variant-numeric: tabular-nums; }
+  #tScore { font-size: 3.5rem; font-weight: 600; margin: 4px 0 0; font-variant-numeric: tabular-nums; }
+  #tScoreNote { color: #888; font-size: 0.85rem; margin: 0 0 10px; }
+  #tAbc .n.scored { color: #fff; }
   #abc, #dAbc { background: #1b1b1b; border: 1px solid #333; border-radius: 6px; padding: 10px; font: 15px/1.5 ui-monospace, Menlo, monospace; white-space: pre-wrap; word-break: break-word; margin: 0 0 8px; }
   .small { font-size: 0.85rem; padding: 6px 14px; background: #333; }
   #version { color: #666; font-size: 0.8rem; margin-top: 14px; }
@@ -149,11 +156,23 @@ window.addEventListener('unhandledrejection', e => log('UNHANDLED ' + (e.reason 
       <button id="tFaster" class="small">+5</button>
       <button id="tStart">Start</button>
     </div>
+    <div id="tMixBox" title="How each note's pitch is measured for the score">
+      <div>Scoring precision: <span id="tMixVal">0</span></div>
+      <div id="tMixRow">
+        <span>median</span>
+        <input id="tMix" type="range" min="0" max="1" step="0.05" value="0">
+        <span>every moment</span>
+      </div>
+    </div>
     <div id="tStatus"></div>
     <div id="tTarget"><small>Target</small><span id="tTargetNote">–</span></div>
     <div id="tYou"><small>You</small><span id="tYouNote">–</span></div>
     <div id="tBar"><div id="tNeedle"></div></div>
     <p id="tError"></p>
+    <div id="tScoreBox" hidden>
+      <div id="tScore"></div>
+      <p id="tScoreNote">Pitch only · each note colored by how close it was</p>
+    </div>
     <pre id="tAbc"></pre>
   </div>
 </section>
@@ -785,7 +804,10 @@ function renderTrain(id) {
     ? 'Last session: ' + fmtDate(m.lastTrained) + ' at ' + m.trainBpm + ' BPM'
     : 'First session';
   tBpmEl.value = m.trainBpm || m.bpm || 80;
+  tMixEl.value = m.scoreMix || 0;
+  tMixValEl.textContent = currentMix();
   resetTrainDisplay();
+  document.getElementById('tScoreBox').hidden = true;
   const parsed = parseAbc(m.abc);
   tErrorEl.textContent = parsed.error || '';
   tStartBtn.disabled = !!parsed.error;
@@ -870,6 +892,9 @@ function trainFrame(beat, hz) {
 }
 
 function trainStarted() {
+  clearScore();
+  training.scored = false;
+  tMixEl.disabled = true;
   for (const ev of training.events) ev.sung = [];
   training.cur = -1;
   training.completed = false;
@@ -881,17 +906,72 @@ function trainStarted() {
   log('train start ' + training.id + ' at ' + bpm + ' BPM');
 }
 
+// ---------- Scoring (step 5): pitch only, exact pitch, continuous ----------
+
+const ZERO_SCORE_CENTS = 100;   // a note this far off (or more) scores 0%; exact scores 100%
+const MIN_SUNG_FRAMES = 3;      // fewer pitch readings than this on a note = not sung (0%)
+
+const centsScore = cents => Math.max(0, 1 - Math.abs(cents) / ZERO_SCORE_CENTS);
+
+// Score of one note, { score 0..1, cents (signed, null if not sung) }.
+// mix (per melody, "Precision" slider) blends two ways of measuring the note:
+//   0 = median: the note's typical pitch, ignores short slides into and out of it
+//   1 = every moment: each pitch reading scored on its own, then averaged, so wobbles and slides cost
+function scoreNote(ev, mix) {
+  if (ev.sung.length < MIN_SUNG_FRAMES) return { score: 0, cents: null };
+  const cents = (median(ev.sung) - ev.midi) * 100;
+  const byMedian = centsScore(cents);
+  const byMoment = ev.sung.reduce((a, m) => a + centsScore((m - ev.midi) * 100), 0) / ev.sung.length;
+  return { score: (1 - mix) * byMedian + mix * byMoment, cents };
+}
+
+// Average of note scores, weighted by each note's written length.
+function scoreSession(events, mix) {
+  let sum = 0, weight = 0;
+  for (const ev of events) {
+    if (ev.midi === null) continue;
+    Object.assign(ev, scoreNote(ev, mix));
+    sum += ev.score * ev.dur;
+    weight += ev.dur;
+  }
+  return weight ? sum / weight : 0;
+}
+
+const scoreColor = sc => 'hsl(' + Math.round(sc * 120) + ', 65%, 32%)'; // red 0% → green 100%
+
+function showScore(t, total) {
+  document.getElementById('tScore').textContent = Math.round(total * 100) + '%';
+  document.getElementById('tScoreBox').hidden = false;
+  t.events.forEach((ev, k) => {
+    if (ev.midi === null) return;
+    for (const span of t.spans[k]) {
+      span.classList.add('scored');
+      span.style.background = scoreColor(ev.score);
+      span.title = ev.cents === null ? 'not sung' : (ev.cents >= 0 ? '+' : '') + Math.round(ev.cents) + ' cents · ' + Math.round(ev.score * 100) + '%';
+    }
+  });
+}
+
+function clearScore() {
+  document.getElementById('tScoreBox').hidden = true;
+  if (training) for (const list of training.spans || []) for (const s of list) { s.classList.remove('scored'); s.style.background = ''; s.title = ''; }
+}
+
 function trainStopped() {
   const t = training;
   tBpmEl.disabled = false;
+  tMixEl.disabled = false;
   resetTrainDisplay();
   if (!t) return;
   if (t.completed) {
     updateMelody(t.id, (list, i) => { list[i].lastTrained = new Date().toISOString(); list[i].trainBpm = bpm; });
     tStatusEl.textContent = 'Done';
-    // Per-note summary for the log (scoring comes in step 5).
-    log('train done: ' + t.events.filter(e => e.midi !== null).map(e =>
-      midiName(e.midi) + (e.sung.length ? ' ' + ((median(e.sung) - e.midi) * 100 >= 0 ? '+' : '') + Math.round((median(e.sung) - e.midi) * 100) + 'c' : ' (silent)')).join(', '));
+    const mix = currentMix();
+    const total = scoreSession(t.events, mix);
+    t.scored = true;
+    showScore(t, total);
+    log('train done, score ' + (total * 100).toFixed(1) + '% (precision ' + mix + '): ' + t.events.filter(e => e.midi !== null).map(e =>
+      midiName(e.midi) + (e.cents === null ? ' (not sung)' : ' ' + (e.cents >= 0 ? '+' : '') + Math.round(e.cents) + 'c') + ' ' + Math.round(e.score * 100) + '%').join(', '));
     const m = loadMelodies().find(x => x.id === t.id);
     if (m) document.getElementById('tLast').textContent = 'Last session: ' + fmtDate(m.lastTrained) + ' at ' + m.trainBpm + ' BPM';
   } else {
@@ -899,6 +979,21 @@ function trainStopped() {
     log('train stopped early');
   }
 }
+
+// Precision slider: saved per melody; moving it after a session re-scores that session.
+const tMixEl = document.getElementById('tMix');
+const tMixValEl = document.getElementById('tMixVal');
+const currentMix = () => Math.round(Number(tMixEl.value) * 100) / 100;
+tMixEl.addEventListener('input', () => {
+  const mix = currentMix();
+  tMixValEl.textContent = mix;
+  if (training && training.scored) showScore(training, scoreSession(training.events, mix));
+});
+tMixEl.addEventListener('change', () => {
+  if (!training) return;
+  updateMelody(training.id, (list, i) => { list[i].scoreMix = currentMix(); });
+  log('precision for ' + training.id + ' set to ' + currentMix());
+});
 
 tStartBtn.addEventListener('click', () => {
   if (!training) return;
