@@ -84,7 +84,7 @@
   #pcLegend { color: #9c9c9c; font-size: 0.8rem; display: flex; align-items: center; gap: 6px; margin-bottom: 4px; }
   #pcLegend .k { display: inline-block; }
   #pcLegend .k.band { width: 16px; height: 10px; background: #3a3a3a; border-top: 2px solid #8a8a8a; box-sizing: border-box; }
-  #pcLegend .k.dot { width: 8px; height: 8px; border-radius: 50%; background: #338ced; margin-left: 10px; }
+  #pcLegend .k.dot { width: 16px; height: 2px; border-radius: 1px; background: #338ced; margin-left: 10px; }
   #pcRow { display: flex; background: #1b1b1b; border: 1px solid #333; border-radius: 6px; overflow: hidden; }
   #pcAxis { display: block; flex: none; }
   #pcWrap { position: relative; overflow-x: auto; flex: 1; min-width: 0; }
@@ -1339,12 +1339,26 @@ function drawPitchChart(playBeat) {
     g.fillRect(x0, y(e.midi + 0.5), Math.max(1, x1 - x0), y(e.midi - 0.5) - y(e.midi + 0.5));
     g.fillStyle = PC.center; g.fillRect(x0, Math.round(y(e.midi)) - 1, Math.max(1, x1 - x0), 2);
   });
-  // Every pitch reading. Readings outside the range sit on the edge.
-  g.fillStyle = PC.dot;
+  // Every pitch reading, joined into a thin line. The line breaks where you were silent
+  // (no reading for over 80 ms); a lone reading shows as a small dot. Readings outside the range sit on the edge.
+  const gapBeats = 0.08 / (beatDur || 0.5);
+  const yc = m => Math.max(PC.padT, Math.min(H - PC.padB, y(m)));
+  g.strokeStyle = PC.dot; g.fillStyle = PC.dot; g.lineWidth = 1.25; g.lineJoin = 'round'; g.lineCap = 'round';
+  let run = [];
+  const flush = () => {
+    if (run.length === 1) { g.beginPath(); g.arc(x(run[0].b), yc(run[0].m), 1, 0, 2 * Math.PI); g.fill(); }
+    else if (run.length > 1) {
+      g.beginPath(); g.moveTo(x(run[0].b), yc(run[0].m));
+      for (let i = 1; i < run.length; i++) g.lineTo(x(run[i].b), yc(run[i].m));
+      g.stroke();
+    }
+    run = [];
+  };
   for (const p of t.pitch) {
-    const yy = Math.max(PC.padT, Math.min(H - PC.padB, y(p.m)));
-    g.beginPath(); g.arc(x(p.b), yy, 1.8, 0, 2 * Math.PI); g.fill();
+    if (run.length && p.b - run[run.length - 1].b > gapBeats) flush();
+    run.push(p);
   }
+  flush();
   // Playhead while singing; keep it in view when the chart is wider than the screen.
   if (playBeat !== null && playBeat >= 0) {
     const px = x(Math.min(playBeat, t.totalBeats));
