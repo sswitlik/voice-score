@@ -3,9 +3,31 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Voice pitch prototype</title>
+<title>Voice Score</title>
+<meta name="theme-color" content="#111111">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon-192.png">
 <style>
-  body { font-family: system-ui, sans-serif; margin: 0; padding: 24px; background: #111; color: #eee; text-align: center; }
+  body { font-family: system-ui, sans-serif; margin: 0; padding: 0 16px 24px; background: #111; color: #eee; text-align: center; }
+  nav { display: flex; justify-content: center; gap: 6px; padding: 12px 0; position: sticky; top: 0; background: #111; z-index: 1; }
+  nav a { color: #aaa; text-decoration: none; padding: 8px 18px; border-radius: 999px; }
+  nav a.active { background: #2a2a2a; color: #fff; }
+  .view { display: none; }
+  .view.active { display: block; }
+  #list { list-style: none; padding: 0; margin: 8px auto; max-width: 600px; text-align: left; }
+  #list li { padding: 12px 14px; border-bottom: 1px solid #2a2a2a; cursor: pointer; }
+  #list li:active { background: #1b1b1b; }
+  #list .row { display: flex; justify-content: space-between; gap: 12px; }
+  #list .name { font-weight: 600; }
+  #list .date, .meta { color: #888; font-size: 0.85rem; }
+  #list .preview { color: #9ad; font: 13px ui-monospace, Menlo, monospace; margin-top: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .empty { color: #888; margin-top: 40px; }
+  #detail { max-width: 600px; margin: 0 auto; text-align: left; }
+  #detail h2 { margin: 8px 0 2px; }
+  .actions { display: flex; gap: 8px; flex-wrap: wrap; }
+  .danger { background: #6b1f1f; }
+  #saved { color: #8c8; margin: 0 0 8px; }
   button { font-size: 1.2rem; padding: 14px 28px; border-radius: 999px; border: none; background: #c0392b; color: #fff; cursor: pointer; }
   button.recording { background: #555; }
   #controls { display: flex; gap: 12px; justify-content: center; align-items: center; flex-wrap: wrap; }
@@ -19,7 +41,7 @@
   #needle { position: absolute; top: 0; left: 50%; width: 4px; height: 100%; background: #6f6; border-radius: 2px; transition: left 0.08s; }
   #result { display: none; text-align: left; max-width: 600px; margin: 20px auto 0; }
   #result h3 { margin: 0 0 6px; font-size: 1rem; color: #aaa; font-weight: normal; }
-  #abc { background: #1b1b1b; border: 1px solid #333; border-radius: 6px; padding: 10px; font: 15px/1.5 ui-monospace, Menlo, monospace; white-space: pre-wrap; word-break: break-word; margin: 0 0 8px; }
+  #abc, #dAbc { background: #1b1b1b; border: 1px solid #333; border-radius: 6px; padding: 10px; font: 15px/1.5 ui-monospace, Menlo, monospace; white-space: pre-wrap; word-break: break-word; margin: 0 0 8px; }
   .small { font-size: 0.85rem; padding: 6px 14px; background: #333; }
   #version { color: #666; font-size: 0.8rem; margin-top: 14px; }
   #logbox { text-align: left; margin: 20px auto 0; max-width: 600px; }
@@ -48,6 +70,12 @@ window.addEventListener('unhandledrejection', e => log('UNHANDLED ' + (e.reason 
 </script>
 </head>
 <body>
+<nav>
+  <a href="#/" data-view="record">Record</a>
+  <a href="#/melodies" data-view="melodies">Melodies</a>
+</nav>
+
+<section id="view-record" class="view">
 <div id="controls">
   <label for="bpm">Tempo</label><input id="bpm" type="number" min="30" max="240" value="80"><label>BPM</label>
   <button id="rec">Record</button>
@@ -60,9 +88,29 @@ window.addEventListener('unhandledrejection', e => log('UNHANDLED ' + (e.reason 
 
 <div id="result">
   <h3>ABC notation</h3>
+  <p id="saved"></p>
   <pre id="abc"></pre>
-  <button id="copyabc" class="small">Copy ABC</button>
+  <div class="actions"><button id="copyabc" class="small">Copy ABC</button><button id="openSaved" class="small">Open in Melodies</button></div>
 </div>
+</section>
+
+<section id="view-melodies" class="view">
+  <ul id="list"></ul>
+  <p id="emptyList" class="empty">No melodies yet. Record one first.</p>
+</section>
+
+<section id="view-melody" class="view">
+  <div id="detail">
+    <h2 id="dName"></h2>
+    <div id="dMeta" class="meta"></div>
+    <pre id="dAbc" style="margin-top:12px"></pre>
+    <div class="actions">
+      <button id="dCopy" class="small">Copy ABC</button>
+      <button id="dRename" class="small">Rename</button>
+      <button id="dDelete" class="small danger">Delete</button>
+    </div>
+  </div>
+</section>
 
 <div id="version"></div>
 <div id="logbox">
@@ -416,9 +464,118 @@ function showResult(frames) {
   log('quantized (1/12 beat): ' + qnotes.map(n => n.midi + '@' + n.s + '-' + n.e).join(' ') + (triplet.size ? ' triplet beats: ' + [...triplet].join(',') : ''));
   const abc = toAbc(qnotes, triplet);
   resultEl.style.display = 'block';
+  savedEl.textContent = '';
+  openSavedBtn.style.display = 'none';
   abcEl.textContent = abc || 'No notes detected. Start singing after the four count-in clicks.';
-  if (abc) log('ABC:\n' + abc);
+  if (!abc) return;
+  log('ABC:\n' + abc);
+  try {
+    const m = addMelody(abc, bpm);
+    lastSavedId = m.id;
+    savedEl.textContent = 'Saved as “' + m.name + '”';
+    abcEl.textContent = m.abc;
+    openSavedBtn.style.display = '';
+    log('saved ' + m.id + ' as ' + m.name);
+  } catch (e) {
+    savedEl.textContent = 'Could not save: ' + e.message;
+    log('save failed: ' + e.message, true);
+  }
 }
+
+// ---------- Saved melodies (localStorage, this device only) ----------
+
+const STORE_KEY = 'voice-score.melodies';
+const savedEl = document.getElementById('saved');
+const openSavedBtn = document.getElementById('openSaved');
+let lastSavedId = null;
+
+function loadMelodies() {
+  try { return JSON.parse(localStorage.getItem(STORE_KEY)) || []; }
+  catch (e) { log('could not read saved melodies: ' + e.message, true); return []; }
+}
+function saveMelodies(list) { localStorage.setItem(STORE_KEY, JSON.stringify(list)); }
+const setTitle = (abc, name) => abc.replace(/^T:.*$/m, 'T:' + name.replace(/[\r\n]/g, ' '));
+
+function addMelody(abc, bpm) {
+  const list = loadMelodies();
+  const used = list.map(m => /^Melody (\d+)$/.exec(m.name)).filter(Boolean).map(r => Number(r[1]));
+  const name = 'Melody ' + (used.length ? Math.max(...used) + 1 : list.length + 1);
+  const m = { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), name, created: new Date().toISOString(), bpm, abc: setTitle(abc, name) };
+  list.unshift(m);
+  saveMelodies(list);
+  return m;
+}
+
+// First notes of the tune: the music lines after the header, joined.
+function preview(abc) {
+  return abc.split('\n').filter(l => !/^[A-Za-z]:/.test(l)).join(' ').replace(/\s+/g, ' ').slice(0, 60);
+}
+const fmtDate = iso => new Date(iso).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+
+function renderList() {
+  const list = loadMelodies();
+  const ul = document.getElementById('list');
+  ul.textContent = '';
+  document.getElementById('emptyList').style.display = list.length ? 'none' : '';
+  for (const m of list) {
+    const li = document.createElement('li');
+    li.innerHTML = '<div class="row"><span class="name"></span><span class="date"></span></div><div class="preview"></div>';
+    li.querySelector('.name').textContent = m.name;
+    li.querySelector('.date').textContent = fmtDate(m.created);
+    li.querySelector('.preview').textContent = preview(m.abc);
+    li.addEventListener('click', () => { location.hash = '#/melody/' + m.id; });
+    ul.appendChild(li);
+  }
+}
+
+let currentId = null;
+function renderDetail(id) {
+  const m = loadMelodies().find(x => x.id === id);
+  if (!m) { location.hash = '#/melodies'; return; }
+  currentId = id;
+  document.getElementById('dName').textContent = m.name;
+  document.getElementById('dMeta').textContent = fmtDate(m.created) + ' · ' + m.bpm + ' BPM';
+  document.getElementById('dAbc').textContent = m.abc;
+}
+
+function updateMelody(id, fn) {
+  const list = loadMelodies();
+  const i = list.findIndex(x => x.id === id);
+  if (i < 0) return;
+  if (fn(list, i) !== false) saveMelodies(list);
+}
+
+document.getElementById('dCopy').addEventListener('click', () => copyText(document.getElementById('dAbc').textContent, 'ABC'));
+document.getElementById('dRename').addEventListener('click', () => {
+  const m = loadMelodies().find(x => x.id === currentId);
+  if (!m) return;
+  const name = (prompt('New name', m.name) || '').trim();
+  if (!name || name === m.name) return;
+  updateMelody(currentId, (list, i) => { list[i].name = name; list[i].abc = setTitle(list[i].abc, name); });
+  log('renamed ' + currentId + ' to ' + name);
+  renderDetail(currentId);
+});
+document.getElementById('dDelete').addEventListener('click', () => {
+  const m = loadMelodies().find(x => x.id === currentId);
+  if (!m || !confirm('Delete “' + m.name + '”? This cannot be undone.')) return;
+  updateMelody(currentId, (list, i) => { list.splice(i, 1); });
+  log('deleted ' + currentId);
+  location.hash = '#/melodies';
+});
+openSavedBtn.addEventListener('click', () => { if (lastSavedId) location.hash = '#/melody/' + lastSavedId; });
+
+// ---------- Views (hash routing, so the phone's Back button works) ----------
+
+function route() {
+  const h = location.hash;
+  let view = 'record';
+  if (h.startsWith('#/melody/')) { view = 'melody'; renderDetail(decodeURIComponent(h.slice(9))); }
+  else if (h === '#/melodies') { view = 'melodies'; renderList(); }
+  if (view !== 'record' && ctx) stop(); // leaving the recorder ends a recording
+  for (const v of document.querySelectorAll('.view')) v.classList.toggle('active', v.id === 'view-' + view);
+  for (const a of document.querySelectorAll('nav a')) a.classList.toggle('active', a.dataset.view === (view === 'melody' ? 'melodies' : view));
+}
+window.addEventListener('hashchange', route);
 
 btn.addEventListener('click', () => {
   log('tap Record/Stop (ctx ' + (ctx ? 'set' : 'null') + ')');
@@ -439,6 +596,14 @@ document.getElementById('version').textContent = 'Version ' + APP_VERSION;
 for (const l of logLines) { const d = document.createElement('div'); d.textContent = l; document.getElementById('log').appendChild(d); }
 document.getElementById('copylog').addEventListener('click', () => copyText('Version ' + APP_VERSION + '\n' + logLines.join('\n'), 'log'));
 document.getElementById('clearlog').addEventListener('click', () => { logLines.length = 0; document.getElementById('log').textContent = ''; });
+route();
+
+// Installable PWA: cache the app for offline use.
+if ('serviceWorker' in navigator && APP_VERSION !== '__VERSION__') {
+  navigator.serviceWorker.register('sw.js').then(
+    () => log('service worker registered'),
+    e => log('service worker failed: ' + e.message, true));
+}
 log('loaded, version ' + APP_VERSION);
 log('userAgent: ' + navigator.userAgent);
 log('secureContext=' + window.isSecureContext + ' mediaDevices=' + !!navigator.mediaDevices + ' getUserMedia=' + !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia) + ' AudioContext=' + !!(window.AudioContext || window.webkitAudioContext));
