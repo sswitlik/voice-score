@@ -30,13 +30,14 @@ const noteEl = document.getElementById('note');
 const centsEl = document.getElementById('cents');
 const needle = document.getElementById('needle');
 
-let ctx, stream, source, analyser, buf, rafId;
+let ctx, stream, source, analyser, buf, rafId, lastRms = 0;
 
 // Autocorrelation pitch detection. Returns Hz or -1 if no clear pitch.
 function detectPitch(data, sampleRate) {
   let rms = 0;
   for (let i = 0; i < data.length; i++) rms += data[i] * data[i];
   rms = Math.sqrt(rms / data.length);
+  lastRms = rms;
   if (rms < 0.01) return -1; // too quiet
 
   const minLag = Math.floor(sampleRate / 1000); // up to 1000 Hz
@@ -72,14 +73,21 @@ function loop() {
   } else {
     freqEl.textContent = '–';
     noteEl.textContent = '–';
-    centsEl.textContent = 'Sing something';
+    centsEl.textContent = 'Listening… mic level ' + Math.round(lastRms * 1000);
   }
   rafId = requestAnimationFrame(loop);
 }
 
 async function start() {
-  stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  // Create and resume the AudioContext inside the tap, before any await,
+  // otherwise iOS Safari leaves it suspended and the analyser only sees silence.
   ctx = new (window.AudioContext || window.webkitAudioContext)();
+  const resumed = ctx.resume();
+  // Phone voice processing (noise suppression, auto gain) can mute or distort singing.
+  stream = await navigator.mediaDevices.getUserMedia({
+    audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+  });
+  await resumed;
   source = ctx.createMediaStreamSource(stream);
   analyser = ctx.createAnalyser();
   analyser.fftSize = 2048;
@@ -92,8 +100,10 @@ async function start() {
 
 function stop() {
   cancelAnimationFrame(rafId);
-  stream.getTracks().forEach(t => t.stop());
-  ctx.close();
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  if (ctx) ctx.close();
+  ctx = null;
+  stream = null;
   btn.textContent = 'Record';
   btn.classList.remove('recording');
   freqEl.textContent = '–';
@@ -102,7 +112,7 @@ function stop() {
 }
 
 btn.addEventListener('click', () => {
-  if (ctx) stop(); else start().catch(err => { centsEl.textContent = 'Microphone error: ' + err.message; });
+  if (ctx) stop(); else start().catch(err => { stop(); centsEl.textContent = 'Microphone error: ' + err.message; });
 });
 </script>
 </body>
