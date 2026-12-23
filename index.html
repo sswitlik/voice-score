@@ -84,7 +84,7 @@
   #pcLegend { color: #9c9c9c; font-size: 0.8rem; display: flex; align-items: center; gap: 6px; margin-bottom: 4px; }
   #pcLegend .k { display: inline-block; }
   #pcLegend .k.band { width: 16px; height: 10px; background: #3a3a3a; border-top: 2px solid #8a8a8a; box-sizing: border-box; }
-  #pcLegend .k.dot { width: 16px; height: 2px; border-radius: 1px; background: #338ced; margin-left: 10px; }
+  #pcLegend .k.dot { width: 22px; height: 3px; border-radius: 1px; background: linear-gradient(90deg, hsl(120,80%,55%), hsl(60,80%,55%), hsl(0,80%,55%)); margin-left: 10px; }
   #pcRow { display: flex; background: #1b1b1b; border: 1px solid #333; border-radius: 6px; overflow: hidden; }
   #pcAxis { display: block; flex: none; }
   #pcWrap { position: relative; overflow-x: auto; flex: 1; min-width: 0; }
@@ -245,7 +245,7 @@ window.addEventListener('unhandledrejection', e => log('UNHANDLED ' + (e.reason 
     <div id="tYou"><small>You</small><span id="tYouNote">–</span></div>
     <div id="tBar"><div id="tNeedle"></div></div>
     <div id="pcBox">
-      <div id="pcLegend"><span class="k band"></span>Target ±50¢<span class="k dot"></span>Your pitch</div>
+      <div id="pcLegend"><span class="k band"></span>Target ±50¢<span class="k dot"></span>Your pitch: on target → 100¢ off</div>
       <div id="pcRow"><canvas id="pcAxis" aria-hidden="true"></canvas><div id="pcWrap"><canvas id="pcCanvas" tabindex="0" aria-label="Pitch over time: target notes and your pitch"></canvas><div id="pcTip" hidden></div></div></div>
     </div>
     <p id="tError"></p>
@@ -1263,7 +1263,7 @@ function trainFrame(beat, hz) {
   if (hz > 0) {
     const sung = hzToMidi(hz);
     if (beat >= 0 && ev.midi !== null) ev.sung.push(sung);
-    if (beat >= 0 && beat <= t.totalBeats) t.pitch.push({ b: beat, m: sung });
+    if (beat >= 0 && beat <= t.totalBeats) t.pitch.push({ b: beat, m: sung, tgt: ev.midi });
     if (ev.midi === null) {
       tYouEl.textContent = describe(hz).name;
       tNeedle.style.left = '50%';
@@ -1339,32 +1339,36 @@ function drawPitchChart(playBeat) {
     g.fillRect(x0, y(e.midi + 0.5), Math.max(1, x1 - x0), y(e.midi - 0.5) - y(e.midi + 0.5));
     g.fillStyle = PC.center; g.fillRect(x0, Math.round(y(e.midi)) - 1, Math.max(1, x1 - x0), 2);
   });
-  // Every pitch reading, joined into a thin line. The line breaks where you were silent
+  // Every pitch reading, joined into a thin line colored by closeness at that instant, on the score's scale:
+  // green on target → red at 100 cents or more off; grey over a rest. The line breaks where you were silent
   // (no reading for over 80 ms); a lone reading shows as a small dot. Readings outside the range sit on the edge.
   const gapBeats = 0.08 / (beatDur || 0.5);
   const yc = m => Math.max(PC.padT, Math.min(H - PC.padB, y(m)));
-  g.strokeStyle = PC.dot; g.fillStyle = PC.dot; g.lineWidth = 1.25; g.lineJoin = 'round'; g.lineCap = 'round';
-  let run = [];
-  const flush = () => {
-    if (run.length === 1) { g.beginPath(); g.arc(x(run[0].b), yc(run[0].m), 1, 0, 2 * Math.PI); g.fill(); }
-    else if (run.length > 1) {
-      g.beginPath(); g.moveTo(x(run[0].b), yc(run[0].m));
-      for (let i = 1; i < run.length; i++) g.lineTo(x(run[i].b), yc(run[i].m));
-      g.stroke();
+  g.lineWidth = 1.25; g.lineJoin = 'round'; g.lineCap = 'round';
+  const pts = t.pitch;
+  for (let i = 0; i < pts.length; i++) {
+    const p = pts[i], prev = pts[i - 1], next = pts[i + 1];
+    const col = pitchColor(p);
+    const joinedPrev = prev && p.b - prev.b <= gapBeats;
+    if (joinedPrev) {
+      g.strokeStyle = col;
+      g.beginPath(); g.moveTo(x(prev.b), yc(prev.m)); g.lineTo(x(p.b), yc(p.m)); g.stroke();
+    } else if (!(next && next.b - p.b <= gapBeats)) {
+      g.fillStyle = col; g.beginPath(); g.arc(x(p.b), yc(p.m), 1, 0, 2 * Math.PI); g.fill();
     }
-    run = [];
-  };
-  for (const p of t.pitch) {
-    if (run.length && p.b - run[run.length - 1].b > gapBeats) flush();
-    run.push(p);
   }
-  flush();
   // Playhead while singing; keep it in view when the chart is wider than the screen.
   if (playBeat !== null && playBeat >= 0) {
     const px = x(Math.min(playBeat, t.totalBeats));
     g.fillStyle = PC.head; g.fillRect(Math.round(px), PC.padT, 1, H - PC.padT - PC.padB);
     if (W > wrapW && (px < pcWrap.scrollLeft + wrapW * 0.2 || px > pcWrap.scrollLeft + wrapW * 0.6)) pcWrap.scrollLeft = px - wrapW / 3;
   }
+}
+
+function pitchColor(p) {
+  if (p.tgt === null || p.tgt === undefined) return PC.ink2;
+  const sc = Math.max(0, 1 - Math.abs(p.m - p.tgt)); // same curve as the score: 0 at 100 cents
+  return 'hsl(' + Math.round(sc * 120) + ', 80%, 55%)';
 }
 
 // Tap / hover after a session: crosshair + reading at that instant.
@@ -1383,7 +1387,7 @@ function showPitchTipAt(p) {
   const g = pcCanvas.getContext('2d');
   const cx = pcGeom.x(p.b);
   g.fillStyle = PC.head; g.fillRect(Math.round(cx), PC.padT, 1, pcGeom.H - PC.padT - PC.padB);
-  g.strokeStyle = PC.surface; g.lineWidth = 2; g.fillStyle = PC.dot;
+  g.strokeStyle = PC.surface; g.lineWidth = 2; g.fillStyle = pitchColor(p);
   g.beginPath(); g.arc(cx, Math.max(PC.padT, Math.min(pcGeom.H - PC.padB, pcGeom.y(p.m))), 4.5, 0, 2 * Math.PI); g.fill(); g.stroke();
   const ev = t.events.find(e => p.b >= e.start && p.b < e.start + e.dur) || t.events[t.events.length - 1];
   const where = 'Bar ' + (Math.floor(p.b / t.beatsPerBar) + 1) + ' · beat ' + (Math.floor(p.b) % t.beatsPerBar + 1);
