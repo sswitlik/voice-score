@@ -69,6 +69,21 @@
   #tScore { font-size: 3.5rem; font-weight: 600; margin: 4px 0 0; font-variant-numeric: tabular-nums; }
   #tScoreNote { color: #888; font-size: 0.85rem; margin: 0 0 10px; }
   #tAbc .n.scored { color: #fff; }
+  #progress { margin-top: 22px; text-align: left; }
+  #progress h3 { margin: 0 0 8px; font-size: 1rem; color: #aaa; font-weight: normal; }
+  #pChartWrap { position: relative; background: #1b1b1b; border: 1px solid #333; border-radius: 6px; padding: 6px 4px 2px; }
+  #pChart { display: block; width: 100%; height: 170px; touch-action: pan-y; }
+  #pChart:focus { outline: 1px solid #9ad; }
+  #pTip { position: absolute; pointer-events: none; background: #2a2a2a; border: 1px solid #474747; border-radius: 6px; padding: 6px 8px; font-size: 0.8rem; color: #efefef; white-space: nowrap; transform: translateX(-50%); }
+  #pTip b { font-size: 0.95rem; }
+  #pList { list-style: none; padding: 0; margin: 10px 0 0; font-size: 0.9rem; }
+  #pList li { display: flex; gap: 10px; padding: 6px 2px; border-bottom: 1px solid #262626; font-variant-numeric: tabular-nums; }
+  #pList .d { flex: 1; color: #aaa; }
+  #pList .s { color: #efefef; font-weight: 600; min-width: 3.2em; text-align: right; }
+  #pList .c { color: #9c9c9c; min-width: 3.4em; text-align: right; }
+  #pList .b { color: #9c9c9c; min-width: 4.5em; text-align: right; }
+  #pNote { color: #888; font-size: 0.8rem; margin: 8px 0 0; }
+  #list .score { color: #efefef; font-weight: 600; margin-left: 8px; }
   #abc, #dAbc { background: #1b1b1b; border: 1px solid #333; border-radius: 6px; padding: 10px; font: 15px/1.5 ui-monospace, Menlo, monospace; white-space: pre-wrap; word-break: break-word; margin: 0 0 8px; }
   .small { font-size: 0.85rem; padding: 6px 14px; background: #333; }
   #version { color: #666; font-size: 0.8rem; margin-top: 14px; }
@@ -174,6 +189,12 @@ window.addEventListener('unhandledrejection', e => log('UNHANDLED ' + (e.reason 
       <p id="tScoreNote">Pitch only · each note colored by how close it was</p>
     </div>
     <pre id="tAbc"></pre>
+    <div id="progress" hidden>
+      <h3>Progress · best score per day</h3>
+      <div id="pChartWrap"><svg id="pChart" tabindex="0" role="img" aria-label="Score per day"></svg><div id="pTip" hidden></div></div>
+      <ul id="pList"></ul>
+      <p id="pNote">Scores use the precision above, so they stay comparable. Saved on this device only.</p>
+    </div>
   </div>
 </section>
 
@@ -601,9 +622,14 @@ function renderList() {
   document.getElementById('emptyList').style.display = list.length ? 'none' : '';
   for (const m of list) {
     const li = document.createElement('li');
-    li.innerHTML = '<div class="row"><span class="name"></span><span class="date"></span></div><div class="preview"></div>';
+    li.innerHTML = '<div class="row"><span class="name"></span><span><span class="date"></span><span class="score"></span></span></div><div class="preview"></div>';
     li.querySelector('.name').textContent = m.name;
     li.querySelector('.date').textContent = fmtDate(m.created);
+    const h = m.history || [];
+    if (h.length) {
+      li.querySelector('.score').textContent = Math.round(sessionScore(h[h.length - 1], m.scoreMix || 0) * 100) + '%';
+      li.querySelector('.score').title = 'Last training score';
+    }
     li.querySelector('.preview').textContent = preview(m.abc);
     li.addEventListener('click', () => { location.hash = '#/melody/' + m.id; });
     ul.appendChild(li);
@@ -806,6 +832,8 @@ function renderTrain(id) {
   tBpmEl.value = m.trainBpm || m.bpm || 80;
   tMixEl.value = m.scoreMix || 0;
   tMixValEl.textContent = currentMix();
+  document.getElementById('tScoreNote').textContent = 'Pitch only · each note colored by how close it was';
+  renderProgress(m);
   resetTrainDisplay();
   document.getElementById('tScoreBox').hidden = true;
   const parsed = parseAbc(m.abc);
@@ -918,11 +946,11 @@ const centsScore = cents => Math.max(0, 1 - Math.abs(cents) / ZERO_SCORE_CENTS);
 //   0 = median: the note's typical pitch, ignores short slides into and out of it
 //   1 = every moment: each pitch reading scored on its own, then averaged, so wobbles and slides cost
 function scoreNote(ev, mix) {
-  if (ev.sung.length < MIN_SUNG_FRAMES) return { score: 0, cents: null };
+  if (ev.sung.length < MIN_SUNG_FRAMES) return { score: 0, cents: null, byMedian: 0, byMoment: 0 };
   const cents = (median(ev.sung) - ev.midi) * 100;
   const byMedian = centsScore(cents);
   const byMoment = ev.sung.reduce((a, m) => a + centsScore((m - ev.midi) * 100), 0) / ev.sung.length;
-  return { score: (1 - mix) * byMedian + mix * byMoment, cents };
+  return { score: (1 - mix) * byMedian + mix * byMoment, cents, byMedian, byMoment };
 }
 
 // Average of note scores, weighted by each note's written length.
@@ -972,12 +1000,151 @@ function trainStopped() {
     showScore(t, total);
     log('train done, score ' + (total * 100).toFixed(1) + '% (precision ' + mix + '): ' + t.events.filter(e => e.midi !== null).map(e =>
       midiName(e.midi) + (e.cents === null ? ' (not sung)' : ' ' + (e.cents >= 0 ? '+' : '') + Math.round(e.cents) + 'c') + ' ' + Math.round(e.score * 100) + '%').join(', '));
+    const kept = saveSession(t.id, t.events, bpm, mix);
+    document.getElementById('tScoreNote').textContent = kept
+      ? 'Saved as today\'s best · pitch only, each note colored by how close it was'
+      : 'Not saved: today\'s best is higher · pitch only, each note colored by how close it was';
     const m = loadMelodies().find(x => x.id === t.id);
-    if (m) document.getElementById('tLast').textContent = 'Last session: ' + fmtDate(m.lastTrained) + ' at ' + m.trainBpm + ' BPM';
+    if (m) {
+      document.getElementById('tLast').textContent = 'Last session: ' + fmtDate(m.lastTrained) + ' at ' + m.trainBpm + ' BPM';
+      renderProgress(m);
+    }
   } else {
     tStatusEl.textContent = 'Stopped';
     log('train stopped early');
   }
+}
+
+// ---------- Progress (step 6): best score per day, per melody, on this device ----------
+
+// Each saved session keeps, per note, [written length, median score, every-moment score] (numbers only,
+// no audio), so every past session can be re-scored with the melody's current precision.
+const dayKey = d => d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+const dayDate = key => { const [y, mo, d] = key.split('-').map(Number); return new Date(y, mo - 1, d); };
+const fmtDay = key => dayDate(key).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
+const fmtDayShort = key => dayDate(key).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+
+function sessionScore(s, mix) {
+  let sum = 0, w = 0;
+  for (const [wt, med, mom] of s.notes) { sum += wt * ((1 - mix) * med + mix * mom); w += wt; }
+  return w ? sum / w : 0;
+}
+
+// Keeps only the best session of each day. Returns true if this session was kept.
+function saveSession(id, events, bpm, mix) {
+  const now = new Date();
+  const entry = {
+    day: dayKey(now), at: now.toISOString(), bpm,
+    notes: events.filter(e => e.midi !== null).map(e => [+e.dur.toFixed(4), +e.byMedian.toFixed(3), +e.byMoment.toFixed(3)]),
+  };
+  let kept = true;
+  updateMelody(id, (list, i) => {
+    const h = list[i].history || (list[i].history = []);
+    const j = h.findIndex(x => x.day === entry.day);
+    if (j < 0) h.push(entry);
+    else if (sessionScore(entry, mix) > sessionScore(h[j], mix)) h[j] = entry;
+    else kept = false;
+    h.sort((a, b) => a.day < b.day ? -1 : a.day > b.day ? 1 : 0);
+    if (!kept) return false;
+  });
+  log('session ' + (kept ? 'saved' : 'not saved (today\'s best is higher)') + ' for ' + id + ', ' + (sessionScore(entry, mix) * 100).toFixed(1) + '%');
+  return kept;
+}
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const CHART = { line: '#338ced', surface: '#1b1b1b', grid: '#303030', axis: '#474747', ink2: '#9c9c9c', ink: '#efefef' };
+function svgEl(tag, attrs, parent) {
+  const el = document.createElementNS(SVG_NS, tag);
+  for (const k in attrs) el.setAttribute(k, attrs[k]);
+  if (parent) parent.appendChild(el);
+  return el;
+}
+
+function renderProgress(m) {
+  const box = document.getElementById('progress');
+  const h = m.history || [];
+  box.hidden = !h.length;
+  if (!h.length) return;
+  const mix = m.id === (training && training.id) ? currentMix() : (m.scoreMix || 0);
+  const pts = h.map(s => ({ day: s.day, t: dayDate(s.day).getTime(), score: sessionScore(s, mix), bpm: s.bpm }));
+
+  // Session list (also the chart's table view), newest first, with the change from the day before.
+  const ul = document.getElementById('pList');
+  ul.textContent = '';
+  for (let k = pts.length - 1; k >= 0; k--) {
+    const li = document.createElement('li');
+    const cells = [['d', fmtDay(pts[k].day)], ['s', Math.round(pts[k].score * 100) + '%'], ['c', ''], ['b', pts[k].bpm + ' BPM']];
+    if (k > 0) {
+      const diff = Math.round(pts[k].score * 100) - Math.round(pts[k - 1].score * 100);
+      cells[2][1] = diff > 0 ? '▲ ' + diff : diff < 0 ? '▼ ' + -diff : '=';
+    }
+    for (const [cls, text] of cells) { const sp = document.createElement('span'); sp.className = cls; sp.textContent = text; li.appendChild(sp); }
+    ul.appendChild(li);
+  }
+
+  // Line chart: score (0–100%) by day.
+  const svg = document.getElementById('pChart');
+  const W = Math.max(260, svg.clientWidth || 360), H = 170;
+  const pad = { l: 38, r: 44, t: 12, b: 24 }; // right padding holds the latest-score label
+  svg.setAttribute('viewBox', '0 0 ' + W + ' ' + H);
+  svg.textContent = '';
+  const t0d = pts[0].t, t1d = pts[pts.length - 1].t;
+  const x = t => pts.length === 1 || t1d === t0d ? (pad.l + W - pad.r) / 2 : pad.l + (t - t0d) / (t1d - t0d) * (W - pad.l - pad.r);
+  const y = v => pad.t + (1 - v) * (H - pad.t - pad.b);
+  for (const v of [0, 0.5, 1]) {
+    svgEl('line', { x1: pad.l, x2: W - pad.r, y1: y(v), y2: y(v), stroke: v === 0 ? CHART.axis : CHART.grid, 'stroke-width': 1, 'shape-rendering': 'crispEdges' }, svg);
+    svgEl('text', { x: pad.l - 6, y: y(v) + 4, 'text-anchor': 'end', fill: CHART.ink2, 'font-size': 11 }, svg).textContent = Math.round(v * 100) + '%';
+  }
+  const xLabels = pts.length === 1 ? [pts[0]] : [pts[0], pts[pts.length - 1]];
+  xLabels.forEach((p, k) => {
+    const anchor = pts.length === 1 ? 'middle' : k === 0 ? 'start' : 'end';
+    svgEl('text', { x: x(p.t), y: H - 6, 'text-anchor': anchor, fill: CHART.ink2, 'font-size': 11 }, svg).textContent = fmtDayShort(p.day);
+  });
+  if (pts.length > 1) {
+    svgEl('path', { d: pts.map((p, k) => (k ? 'L' : 'M') + x(p.t).toFixed(1) + ' ' + y(p.score).toFixed(1)).join(' '),
+      fill: 'none', stroke: CHART.line, 'stroke-width': 2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' }, svg);
+  }
+  const cross = svgEl('line', { y1: pad.t, y2: H - pad.b, stroke: CHART.axis, 'stroke-width': 1, visibility: 'hidden' }, svg);
+  const dots = pts.map(p => svgEl('circle', { cx: x(p.t), cy: y(p.score), r: pts.length > 40 ? 3 : 4, fill: CHART.line, stroke: CHART.surface, 'stroke-width': 2 }, svg));
+  // Direct label on the latest score only.
+  const last = pts[pts.length - 1];
+  svgEl('text', { x: x(last.t) + 9, y: y(last.score) + 4, 'text-anchor': 'start', fill: CHART.ink, 'font-size': 12, 'font-weight': 600 }, svg)
+    .textContent = Math.round(last.score * 100) + '%';
+
+  // Hover / tap: crosshair snaps to the nearest day, tooltip shows date, score, tempo.
+  const tip = document.getElementById('pTip');
+  let active = -1;
+  const show = k => {
+    active = k;
+    const p = pts[k];
+    cross.setAttribute('x1', x(p.t)); cross.setAttribute('x2', x(p.t)); cross.setAttribute('visibility', 'visible');
+    dots.forEach((d, j) => d.setAttribute('r', j === k ? 6 : (pts.length > 40 ? 3 : 4)));
+    tip.textContent = '';
+    const b = document.createElement('b'); b.textContent = Math.round(p.score * 100) + '%';
+    tip.append(b, document.createElement('br'), document.createTextNode(fmtDay(p.day) + ' · ' + p.bpm + ' BPM'));
+    tip.hidden = false;
+    const scale = svg.clientWidth / W;
+    const left = Math.max(60, Math.min(svg.clientWidth - 60, x(p.t) * scale));
+    tip.style.left = left + 4 + 'px';
+    tip.style.top = Math.max(0, y(p.score) * scale - 52) + 'px';
+  };
+  const hide = () => { active = -1; tip.hidden = true; cross.setAttribute('visibility', 'hidden'); dots.forEach(d => d.setAttribute('r', pts.length > 40 ? 3 : 4)); };
+  const nearest = ev => {
+    const r = svg.getBoundingClientRect();
+    const px = (ev.clientX - r.left) * W / r.width;
+    let best = 0;
+    pts.forEach((p, k) => { if (Math.abs(x(p.t) - px) < Math.abs(x(pts[best].t) - px)) best = k; });
+    return best;
+  };
+  svg.onpointermove = svg.onpointerdown = ev => show(nearest(ev));
+  svg.onpointerleave = hide;
+  svg.onblur = hide;
+  svg.onkeydown = ev => {
+    if (ev.key === 'ArrowLeft') show(Math.max(0, (active < 0 ? pts.length : active) - 1));
+    else if (ev.key === 'ArrowRight') show(Math.min(pts.length - 1, active + 1));
+    else if (ev.key === 'Escape') hide();
+  };
+  svg.setAttribute('aria-label', 'Best score per day, ' + pts.length + ' day' + (pts.length > 1 ? 's' : '') + ', latest ' + Math.round(last.score * 100) + '%');
 }
 
 // Precision slider: saved per melody; moving it after a session re-scores that session.
@@ -988,6 +1155,8 @@ tMixEl.addEventListener('input', () => {
   const mix = currentMix();
   tMixValEl.textContent = mix;
   if (training && training.scored) showScore(training, scoreSession(training.events, mix));
+  const m = training && loadMelodies().find(x => x.id === training.id);
+  if (m) renderProgress(m);
 });
 tMixEl.addEventListener('change', () => {
   if (!training) return;
