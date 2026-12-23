@@ -8,15 +8,22 @@
   body { font-family: system-ui, sans-serif; margin: 0; padding: 24px; background: #111; color: #eee; text-align: center; }
   button { font-size: 1.2rem; padding: 14px 28px; border-radius: 999px; border: none; background: #c0392b; color: #fff; cursor: pointer; }
   button.recording { background: #555; }
-  #freq { font-size: 3.5rem; font-variant-numeric: tabular-nums; margin: 24px 0 4px; }
+  #controls { display: flex; gap: 12px; justify-content: center; align-items: center; flex-wrap: wrap; }
+  #controls label { color: #aaa; }
+  #bpm { width: 4.5em; font-size: 1.1rem; padding: 8px; border-radius: 8px; border: 1px solid #444; background: #222; color: #eee; text-align: center; }
+  #status { color: #fc6; min-height: 1.4em; margin-top: 12px; font-size: 1.2rem; }
+  #freq { font-size: 3.5rem; font-variant-numeric: tabular-nums; margin: 12px 0 4px; }
   #note { font-size: 1.6rem; color: #9ad; }
   #cents { color: #aaa; margin-top: 6px; }
   #bar { position: relative; height: 18px; max-width: 420px; margin: 20px auto; background: #333; border-radius: 9px; }
   #needle { position: absolute; top: 0; left: 50%; width: 4px; height: 100%; background: #6f6; border-radius: 2px; transition: left 0.08s; }
+  #result { display: none; text-align: left; max-width: 600px; margin: 20px auto 0; }
+  #result h3 { margin: 0 0 6px; font-size: 1rem; color: #aaa; font-weight: normal; }
+  #abc { background: #1b1b1b; border: 1px solid #333; border-radius: 6px; padding: 10px; font: 15px/1.5 ui-monospace, Menlo, monospace; white-space: pre-wrap; word-break: break-word; margin: 0 0 8px; }
+  .small { font-size: 0.85rem; padding: 6px 14px; background: #333; }
   #version { color: #666; font-size: 0.8rem; margin-top: 14px; }
   #logbox { text-align: left; margin: 20px auto 0; max-width: 600px; }
   #logbox .tools { display: flex; gap: 8px; margin-bottom: 6px; }
-  #logbox .tools button { font-size: 0.85rem; padding: 6px 14px; background: #333; }
   #log { background: #000; color: #8f8; font: 12px/1.4 ui-monospace, Menlo, monospace; padding: 8px; height: 40vh; overflow-y: auto; white-space: pre-wrap; word-break: break-word; border-radius: 6px; }
   #log .err { color: #f77; }
 </style>
@@ -41,26 +48,49 @@ window.addEventListener('unhandledrejection', e => log('UNHANDLED ' + (e.reason 
 </script>
 </head>
 <body>
-<button id="rec">Record</button>
+<div id="controls">
+  <label for="bpm">Tempo</label><input id="bpm" type="number" min="30" max="240" value="80"><label>BPM</label>
+  <button id="rec">Record</button>
+</div>
+<div id="status"></div>
 <div id="freq">–</div>
 <div id="note">–</div>
 <div id="bar"><div id="needle"></div></div>
 <div id="cents">Sing something</div>
+
+<div id="result">
+  <h3>ABC notation</h3>
+  <pre id="abc"></pre>
+  <button id="copyabc" class="small">Copy ABC</button>
+</div>
+
 <div id="version"></div>
 <div id="logbox">
-  <div class="tools"><button id="copylog">Copy log</button><button id="clearlog">Clear</button></div>
+  <div class="tools"><button id="copylog" class="small">Copy log</button><button id="clearlog" class="small">Clear</button></div>
   <div id="log"></div>
 </div>
 
 <script>
 const NAMES = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+const BEATS_PER_BAR = 4;            // M:4/4
+const UNITS_PER_BEAT = 12;          // 1/12 beat: fits both sixteenths (3) and eighth triplets (4)
+const UNITS_PER_BAR = BEATS_PER_BAR * UNITS_PER_BEAT;
+const MIN_NOTE_SEC = 0.06;          // shorter blips are dropped
+
 const btn = document.getElementById('rec');
+const bpmEl = document.getElementById('bpm');
+const statusEl = document.getElementById('status');
 const freqEl = document.getElementById('freq');
 const noteEl = document.getElementById('note');
 const centsEl = document.getElementById('cents');
 const needle = document.getElementById('needle');
+const resultEl = document.getElementById('result');
+const abcEl = document.getElementById('abc');
 
 let ctx, stream, source, analyser, buf, rafId, lastRms = 0;
+let bpm, beatDur, t0, latency, frames, metroTimer, nextClickBeat;
+
+// ---------- Pitch detection ----------
 
 // Autocorrelation pitch detection. Returns Hz or -1 if no clear pitch.
 function detectPitch(data, sampleRate) {
@@ -82,28 +112,53 @@ function detectPitch(data, sampleRate) {
   return sampleRate / bestLag;
 }
 
+const hzToMidi = hz => 69 + 12 * Math.log2(hz / 440);
+
 // Nearest note and deviation in cents (A4 = 440 Hz, MIDI 69)
 function describe(hz) {
-  const midi = 69 + 12 * Math.log2(hz / 440);
+  const midi = hzToMidi(hz);
   const nearest = Math.round(midi);
   const cents = Math.round((midi - nearest) * 100);
   const name = NAMES[((nearest % 12) + 12) % 12] + (Math.floor(nearest / 12) - 1);
   return { name, cents };
 }
 
-let lastLogAt = 0, frames = 0;
+// ---------- Metronome ----------
+
+// Short high click (above the 1000 Hz detection range, so the mic doesn't read it as a note).
+function click(time, accent) {
+  const osc = ctx.createOscillator();
+  const gain = ctx.createGain();
+  osc.frequency.value = accent ? 2400 : 1800;
+  gain.gain.setValueAtTime(0, time);
+  gain.gain.linearRampToValueAtTime(accent ? 0.25 : 0.15, time + 0.002);
+  gain.gain.exponentialRampToValueAtTime(0.0001, time + 0.03);
+  osc.connect(gain).connect(ctx.destination);
+  osc.start(time);
+  osc.stop(time + 0.04);
+}
+
+// Look-ahead scheduler. Beat -4..-1 is the count-in bar; beat 0 is where the melody starts.
+function scheduleClicks() {
+  while (t0 + nextClickBeat * beatDur < ctx.currentTime + 0.15) {
+    click(t0 + nextClickBeat * beatDur, ((nextClickBeat % BEATS_PER_BAR) + BEATS_PER_BAR) % BEATS_PER_BAR === 0);
+    nextClickBeat++;
+  }
+}
+
+// ---------- Live loop ----------
+
 function loop() {
   analyser.getFloatTimeDomainData(buf);
   const hz = detectPitch(buf, ctx.sampleRate);
-  frames++;
-  const now = performance.now();
-  if (now - lastLogAt > 1000) {
-    let peak = 0;
-    for (let i = 0; i < buf.length; i++) peak = Math.max(peak, Math.abs(buf[i]));
-    log('frames=' + frames + ' ctx=' + ctx.state + ' rms=' + lastRms.toFixed(4) + ' peak=' + peak.toFixed(4) + ' hz=' + (hz > 0 ? hz.toFixed(1) : 'none'));
-    lastLogAt = now;
-    frames = 0;
-  }
+  // Time the sound was sung, aligned with the clicks the singer heard.
+  const t = ctx.currentTime - buf.length / ctx.sampleRate / 2 - latency;
+  const beat = (t - t0) / beatDur;
+  if (beat >= 0) frames.push({ t, m: hz > 0 ? hzToMidi(hz) : null });
+
+  if (beat < 0) statusEl.textContent = 'Count-in ' + Math.min(BEATS_PER_BAR, Math.floor(beat + BEATS_PER_BAR) + 1);
+  else statusEl.textContent = 'Bar ' + (Math.floor(beat / BEATS_PER_BAR) + 1) + ' · beat ' + (Math.floor(beat) % BEATS_PER_BAR + 1);
+
   if (hz > 0) {
     const { name, cents } = describe(hz);
     freqEl.textContent = hz.toFixed(1) + ' Hz';
@@ -120,12 +175,16 @@ function loop() {
 
 async function start() {
   log('start()');
+  bpm = Math.max(30, Math.min(240, Number(bpmEl.value) || 80));
+  bpmEl.value = bpm;
+  beatDur = 60 / bpm;
   // Create and resume the AudioContext inside the tap, before any await,
   // otherwise iOS Safari leaves it suspended and the analyser only sees silence.
-  ctx = new (window.AudioContext || window.webkitAudioContext)();
-  log('AudioContext created, state=' + ctx.state + ' sampleRate=' + ctx.sampleRate);
-  ctx.onstatechange = () => log('AudioContext state -> ' + (ctx && ctx.state));
-  const resumed = ctx.resume();
+  const c = new (window.AudioContext || window.webkitAudioContext)();
+  ctx = c;
+  log('AudioContext created, state=' + c.state + ' sampleRate=' + c.sampleRate);
+  c.onstatechange = () => log('AudioContext state -> ' + c.state);
+  const resumed = c.resume();
   log('getUserMedia…');
   // Phone voice processing (noise suppression, auto gain) can mute or distort singing.
   stream = await navigator.mediaDevices.getUserMedia({
@@ -133,38 +192,232 @@ async function start() {
   });
   const track = stream.getAudioTracks()[0];
   log('mic ok: ' + (track ? track.label + ' enabled=' + track.enabled + ' muted=' + track.muted + ' state=' + track.readyState : 'NO AUDIO TRACK'));
+  let inLatency = 0;
   if (track) {
-    if (track.getSettings) log('track settings: ' + JSON.stringify(track.getSettings()));
+    const settings = track.getSettings ? track.getSettings() : {};
+    log('track settings: ' + JSON.stringify(settings));
+    inLatency = settings.latency || 0;
     track.onmute = () => log('track muted', true);
     track.onunmute = () => log('track unmuted');
     track.onended = () => log('track ended', true);
   }
   await resumed;
-  log('resumed, state=' + ctx.state);
-  source = ctx.createMediaStreamSource(stream);
-  analyser = ctx.createAnalyser();
+  log('resumed, state=' + c.state);
+  source = c.createMediaStreamSource(stream);
+  analyser = c.createAnalyser();
   analyser.fftSize = 2048;
   buf = new Float32Array(analyser.fftSize);
   source.connect(analyser);
+  latency = (c.outputLatency || 0) + (c.baseLatency || 0) + inLatency;
+  log('analyser connected; bpm=' + bpm + ' latency=' + latency.toFixed(3) + 's (out=' + (c.outputLatency || 0).toFixed(3) + ' base=' + (c.baseLatency || 0).toFixed(3) + ' in=' + inLatency.toFixed(3) + ')');
+
+  frames = [];
+  t0 = c.currentTime + 0.3 + BEATS_PER_BAR * beatDur; // one count-in bar
+  nextClickBeat = -BEATS_PER_BAR;
+  scheduleClicks();
+  metroTimer = setInterval(scheduleClicks, 25);
+
+  resultEl.style.display = 'none';
   btn.textContent = 'Stop';
   btn.classList.add('recording');
-  log('analyser connected, fftSize=' + analyser.fftSize);
-  lastLogAt = 0;
   loop();
 }
 
 function stop() {
   log('stop()');
   cancelAnimationFrame(rafId);
+  clearInterval(metroTimer);
   if (stream) stream.getTracks().forEach(t => t.stop());
   if (ctx) ctx.close();
   ctx = null;
   stream = null;
   btn.textContent = 'Record';
   btn.classList.remove('recording');
+  statusEl.textContent = '';
   freqEl.textContent = '–';
   noteEl.textContent = '–';
   centsEl.textContent = 'Sing something';
+  if (frames && frames.length) {
+    showResult(frames);
+    frames = null;
+  }
+}
+
+// ---------- Melody -> notes ----------
+
+function median(a) {
+  const s = [...a].sort((x, y) => x - y);
+  return s[Math.floor(s.length / 2)];
+}
+
+// Split pitch frames into notes {start, end (seconds), midi}.
+function segment(frames) {
+  const notes = [];
+  let cur = null, nulls = 0, devs = [];
+  const close = endT => {
+    if (cur && endT - cur.start >= MIN_NOTE_SEC) notes.push({ start: cur.start, end: endT, midi: Math.round(median(cur.ms)) });
+    cur = null;
+  };
+  for (const f of frames) {
+    if (f.m === null) {
+      if (cur && ++nulls === 3) close(cur.lastT);
+      devs = [];
+      continue;
+    }
+    nulls = 0;
+    if (!cur) { cur = { start: f.t, ms: [f.m], lastT: f.t }; continue; }
+    if (Math.abs(f.m - median(cur.ms.slice(-15))) > 0.7) {
+      devs.push(f);
+      if (devs.length === 3) { // pitch moved for ~50 ms: a new note
+        close(devs[0].t);
+        cur = { start: devs[0].t, ms: devs.map(d => d.m), lastT: f.t };
+        devs = [];
+      }
+      continue;
+    }
+    for (const d of devs) cur.ms.push(d.m); // short wobble: keep it in the note
+    devs = [];
+    cur.ms.push(f.m);
+    cur.lastT = f.t;
+  }
+  if (cur) close(cur.lastT);
+  return notes;
+}
+
+// Snap notes to the grid. Each beat is either straight sixteenths or eighth triplets,
+// whichever fits the note starts/ends in that beat better. Returns notes in 1/12-beat units.
+function quantize(notes) {
+  const toBeat = t => (t - t0) / beatDur;
+  const events = [];
+  for (const n of notes) { events.push(toBeat(n.start)); events.push(toBeat(n.end)); }
+  const triplet = new Set();
+  const byBeat = new Map();
+  for (const x of events) {
+    const b = Math.floor(x + 0.1);
+    if (!byBeat.has(b)) byBeat.set(b, []);
+    byBeat.get(b).push(x);
+  }
+  for (const [b, xs] of byBeat) {
+    let e4 = 0, e3 = 0, offTriplet = false;
+    for (const x of xs) {
+      e4 += (x - Math.round(x * 4) / 4) ** 2;
+      e3 += (x - Math.round(x * 3) / 3) ** 2;
+      if (Math.round(x * 3) % 3 !== 0) offTriplet = true;
+    }
+    if (offTriplet && e3 < 0.5 * e4) triplet.add(b);
+  }
+  const snap = x => triplet.has(Math.floor(x + 0.1)) ? Math.round(x * 3) * 4 : Math.round(x * 4) * 3;
+  const stepAt = u => triplet.has(Math.floor(u / UNITS_PER_BEAT)) ? 4 : 3;
+
+  const out = [];
+  for (const n of notes) {
+    const s = Math.max(0, snap(toBeat(n.start)));
+    let e = snap(toBeat(n.end));
+    if (e <= s) e = s + stepAt(s);
+    if (out.length && s <= out[out.length - 1].s) continue; // two notes on one grid point: keep the first
+    if (out.length && out[out.length - 1].e > s) out[out.length - 1].e = s;
+    out.push({ s, e, midi: n.midi });
+  }
+  return { qnotes: out, triplet };
+}
+
+// ---------- Notes -> ABC ----------
+
+// MIDI -> ABC pitch, sharps only (K:C). `acc` tracks accidentals already set in this bar.
+function abcPitch(midi, acc) {
+  const letters = ['C', 'C', 'D', 'D', 'E', 'F', 'F', 'G', 'G', 'A', 'A', 'B'];
+  const sharp = [0, 1, 0, 1, 0, 0, 1, 0, 1, 0, 1, 0];
+  const pc = ((midi % 12) + 12) % 12;
+  const octave = Math.floor(midi / 12) - 1; // C4 = middle C = "C"
+  let name = letters[pc];
+  if (octave >= 5) name = name.toLowerCase() + "'".repeat(octave - 5);
+  else name = name + ','.repeat(4 - octave);
+  let prefix = '';
+  if (sharp[pc]) { if (acc[name] !== '^') prefix = '^'; acc[name] = '^'; }
+  else if (acc[name] === '^') { prefix = '='; acc[name] = '='; }
+  return prefix + name;
+}
+
+// Note lengths in sixteenths (L:1/16) that need no tie.
+const PLAIN_LENGTHS = [16, 12, 8, 6, 4, 3, 2, 1];
+const lenStr = n => n === 1 ? '' : String(n);
+
+function toAbc(qnotes, triplet) {
+  if (!qnotes.length) return null;
+  const firstBar = Math.floor(qnotes[0].s / UNITS_PER_BAR);
+  const lastBar = Math.floor((qnotes[qnotes.length - 1].e - 1) / UNITS_PER_BAR);
+  // Timeline of notes and rests covering whole bars.
+  const segs = [];
+  let pos = firstBar * UNITS_PER_BAR;
+  for (const n of qnotes) {
+    if (n.s > pos) segs.push({ s: pos, e: n.s, midi: null });
+    segs.push(n);
+    pos = n.e;
+  }
+  const end = (lastBar + 1) * UNITS_PER_BAR;
+  if (end > pos) segs.push({ s: pos, e: end, midi: null });
+
+  // Cut points: every bar line, and both edges of every triplet beat.
+  const cuts = new Set();
+  for (let b = firstBar; b <= lastBar + 1; b++) cuts.add(b * UNITS_PER_BAR);
+  for (const beat of triplet) { cuts.add(beat * UNITS_PER_BEAT); cuts.add((beat + 1) * UNITS_PER_BEAT); }
+  const pieces = [];
+  for (const seg of segs) {
+    let s = seg.s;
+    const inner = [...cuts].filter(c => c > seg.s && c < seg.e).sort((a, b) => a - b);
+    for (const c of [...inner, seg.e]) {
+      pieces.push({ s, e: c, midi: seg.midi, tie: seg.midi !== null && c < seg.e });
+      s = c;
+    }
+  }
+
+  const bars = [];
+  let barTokens = [], acc = {}, curBar = firstBar;
+  const flushBar = () => { bars.push(barTokens.join(' ').replace(/ (?=-)/g, '')); barTokens = []; acc = {}; };
+  for (let i = 0; i < pieces.length; i++) {
+    const p = pieces[i];
+    const bar = Math.floor(p.s / UNITS_PER_BAR);
+    if (bar !== curBar) { flushBar(); curBar = bar; }
+    const beat = Math.floor(p.s / UNITS_PER_BEAT);
+    if (triplet.has(beat) && p.e - p.s < UNITS_PER_BEAT) {
+      // Gather this triplet beat's pieces: (3:2:n, each 1/3 beat written as an eighth.
+      const group = [];
+      while (i < pieces.length && Math.floor(pieces[i].s / UNITS_PER_BEAT) === beat) group.push(pieces[i++]);
+      i--;
+      let tok = '(3:2:' + group.length;
+      for (const g of group) {
+        const len = lenStr((g.e - g.s) / 4 * 2);
+        tok += (g.midi === null ? 'z' : abcPitch(g.midi, acc)) + len + (g.tie ? '-' : '');
+      }
+      barTokens.push(tok);
+      continue;
+    }
+    // Straight: lengths in sixteenths, split into tied plain lengths where needed.
+    let left = (p.e - p.s) / 3;
+    const parts = [];
+    while (left > 0) { const l = PLAIN_LENGTHS.find(x => x <= left); parts.push(l); left -= l; }
+    parts.forEach((l, k) => {
+      if (p.midi === null) barTokens.push('z' + lenStr(l));
+      else barTokens.push(abcPitch(p.midi, acc) + lenStr(l) + (k < parts.length - 1 || p.tie ? '-' : ''));
+    });
+  }
+  flushBar();
+
+  const lines = [];
+  for (let i = 0; i < bars.length; i += 4) lines.push(bars.slice(i, i + 4).join(' | ') + ' |');
+  lines[lines.length - 1] = lines[lines.length - 1].replace(/\|$/, '|]');
+  return ['X:1', 'T:Untitled', 'M:4/4', 'L:1/16', 'Q:1/4=' + bpm, 'K:C', ...lines].join('\n');
+}
+
+function showResult(frames) {
+  const notes = segment(frames);
+  log('frames=' + frames.length + ' notes=' + notes.length + ': ' + notes.map(n => n.midi + '@' + ((n.start - t0) / beatDur).toFixed(2) + '-' + ((n.end - t0) / beatDur).toFixed(2)).join(' '));
+  const { qnotes, triplet } = quantize(notes);
+  log('quantized (1/12 beat): ' + qnotes.map(n => n.midi + '@' + n.s + '-' + n.e).join(' ') + (triplet.size ? ' triplet beats: ' + [...triplet].join(',') : ''));
+  const abc = toAbc(qnotes, triplet);
+  resultEl.style.display = 'block';
+  abcEl.textContent = abc || 'No notes detected. Start singing after the four count-in clicks.';
+  if (abc) log('ABC:\n' + abc);
 }
 
 btn.addEventListener('click', () => {
@@ -176,13 +429,15 @@ btn.addEventListener('click', () => {
   });
 });
 
+function copyText(text, what) {
+  (navigator.clipboard ? navigator.clipboard.writeText(text) : Promise.reject(new Error('no clipboard')))
+    .then(() => log(what + ' copied'), e => log('copy failed: ' + e.message, true));
+}
+document.getElementById('copyabc').addEventListener('click', () => copyText(abcEl.textContent, 'ABC'));
+
 document.getElementById('version').textContent = 'Version ' + APP_VERSION;
 for (const l of logLines) { const d = document.createElement('div'); d.textContent = l; document.getElementById('log').appendChild(d); }
-document.getElementById('copylog').addEventListener('click', () => {
-  const text = 'Version ' + APP_VERSION + '\n' + logLines.join('\n');
-  (navigator.clipboard ? navigator.clipboard.writeText(text) : Promise.reject(new Error('no clipboard')))
-    .then(() => log('log copied'), e => log('copy failed: ' + e.message, true));
-});
+document.getElementById('copylog').addEventListener('click', () => copyText('Version ' + APP_VERSION + '\n' + logLines.join('\n'), 'log'));
 document.getElementById('clearlog').addEventListener('click', () => { logLines.length = 0; document.getElementById('log').textContent = ''; });
 log('loaded, version ' + APP_VERSION);
 log('userAgent: ' + navigator.userAgent);
