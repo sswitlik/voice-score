@@ -91,6 +91,9 @@
   #pcCanvas { display: block; touch-action: pan-x; }
   #pcCanvas:focus { outline: 1px solid #9ad; }
   #pcTip { position: absolute; top: 4px; pointer-events: none; background: #2a2a2a; border: 1px solid #474747; border-radius: 6px; padding: 5px 8px; font-size: 0.8rem; color: #efefef; white-space: nowrap; transform: translateX(-50%); }
+  #tTrRow { display: flex; gap: 8px; justify-content: center; align-items: center; margin-top: 12px; }
+  #tTrVal { min-width: 7.5em; color: #eee; font-variant-numeric: tabular-nums; }
+  #tTrVal.on { color: #fc6; }
   #tMixBox { margin: 14px auto 0; max-width: 360px; color: #aaa; font-size: 0.85rem; }
   #tMixRow { display: flex; align-items: center; gap: 8px; margin-top: 4px; }
   #tMix { flex: 1; min-width: 0; accent-color: #9ad; }
@@ -222,6 +225,12 @@ window.addEventListener('unhandledrejection', e => log('UNHANDLED ' + (e.reason 
       <input id="tBpm" type="number" min="30" max="240"><span class="meta">BPM</span>
       <button id="tFaster" class="small">+5</button>
       <button id="tStart">Start</button>
+    </div>
+    <div id="tTrRow">
+      <span class="meta">Transpose</span>
+      <button id="tTrDown" class="small">−1</button>
+      <span id="tTrVal">0</span>
+      <button id="tTrUp" class="small">+1</button>
     </div>
     <div id="tMixBox" title="How each note's pitch is measured for the score">
       <div>Scoring precision: <span id="tMixVal">0</span></div>
@@ -1135,13 +1144,21 @@ function renderTrain(id) {
   renderProgress(m);
   resetTrainDisplay();
   document.getElementById('tScoreBox').hidden = true;
-  const parsed = parseAbc(m.abc);
+  // Transposition (per melody): the notation is rewritten in the new pitches and the targets follow it.
+  const tr = m.transpose || 0;
+  showTranspose(tr);
+  let text = m.abc;
+  let parsed = parseAbc(m.abc);
+  if (!parsed.error && tr) {
+    text = transposeAbc(m.abc, parsed, tr);
+    parsed = parseAbc(text);
+  }
   tErrorEl.textContent = parsed.error || '';
   tStartBtn.disabled = !!parsed.error;
   document.getElementById('pcBox').hidden = !!parsed.error;
   pcTip.hidden = true;
   if (parsed.error) { training = null; tAbcEl.textContent = m.abc; log('train: ' + parsed.error, true); return; }
-  training = { id, ...parsed, cur: -1, completed: false, pitch: [] };
+  training = { id, ...parsed, cur: -1, completed: false, pitch: [], transpose: tr };
   requestAnimationFrame(() => drawPitchChart(null));
   // Tune lines (header left out) with a span around every note and rest, so the current one can be highlighted.
   const marks = [];
@@ -1151,17 +1168,58 @@ function renderTrain(id) {
   let p = parsed.bodyStart;
   training.spans = parsed.events.map(() => []);
   for (const [a, b, k] of marks) {
-    tAbcEl.appendChild(document.createTextNode(m.abc.slice(p, a)));
+    tAbcEl.appendChild(document.createTextNode(text.slice(p, a)));
     const span = document.createElement('span');
     span.className = 'n';
-    span.textContent = m.abc.slice(a, b);
+    span.textContent = text.slice(a, b);
     tAbcEl.appendChild(span);
     training.spans[k].push(span);
     p = b;
   }
-  tAbcEl.appendChild(document.createTextNode(m.abc.slice(p)));
-  log('train: ' + parsed.events.length + ' events, ' + parsed.totalBeats.toFixed(2) + ' beats, ' + parsed.beatsPerBar + ' beats/bar');
+  tAbcEl.appendChild(document.createTextNode(text.slice(p)));
+  log('train: ' + (tr ? 'transposed ' + (tr > 0 ? '+' : '') + tr + ', ' : '') + parsed.events.length + ' events, ' + parsed.totalBeats.toFixed(2) + ' beats, ' + parsed.beatsPerBar + ' beats/bar');
 }
+
+// Rewrites the tune's notes `tr` semitones up or down (sharps only, K:C). Lengths, ties, bar lines,
+// rests and everything else stay as written; accidentals are re-set per bar.
+function transposeAbc(abc, parsed, tr) {
+  const toks = [];
+  for (const ev of parsed.events) if (ev.midi !== null) for (const [a, b] of ev.ranges) toks.push({ a, b, midi: ev.midi + tr });
+  toks.sort((x, y) => x.a - y.a);
+  let out = abc.slice(0, parsed.bodyStart), pos = parsed.bodyStart, acc = {};
+  for (const t of toks) {
+    const between = abc.slice(pos, t.a);
+    if (between.includes('|')) acc = {};
+    out += between;
+    const tok = abc.slice(t.a, t.b);
+    const pitch = /^(\^\^|\^|__|_|=)?[A-Ga-g][,']*/.exec(tok)[0];
+    out += abcPitch(t.midi, acc) + tok.slice(pitch.length);
+    pos = t.b;
+  }
+  return out + abc.slice(pos);
+}
+
+function showTranspose(tr) {
+  const el = document.getElementById('tTrVal');
+  el.textContent = tr ? (tr > 0 ? '+' : '') + tr + ' (C → ' + NAMES[((tr % 12) + 12) % 12] + ')' : '0 (as written)';
+  el.classList.toggle('on', !!tr);
+}
+
+function setTranspose(d) {
+  if (!training || mode === 'train') return;
+  const id = training.id;
+  const m = loadMelodies().find(x => x.id === id);
+  if (!m) return;
+  const tr = Math.max(-12, Math.min(12, (m.transpose || 0) + d));
+  if (tr === (m.transpose || 0)) return;
+  updateMelody(id, (list, i) => { list[i].transpose = tr; });
+  const keepBpm = tBpmEl.value; // keep a tempo picked but not yet used
+  renderTrain(id);
+  tBpmEl.value = keepBpm;
+  log('transpose ' + id + ' ' + tr);
+}
+document.getElementById('tTrDown').addEventListener('click', () => setTranspose(-1));
+document.getElementById('tTrUp').addEventListener('click', () => setTranspose(1));
 
 function resetTrainDisplay() {
   tStatusEl.textContent = '';
@@ -1351,6 +1409,7 @@ function trainStarted() {
   tStartBtn.textContent = 'Stop';
   tStartBtn.classList.add('recording');
   tBpmEl.disabled = true;
+  document.getElementById('tTrDown').disabled = document.getElementById('tTrUp').disabled = true;
   updateMelody(training.id, (list, i) => { list[i].trainBpm = bpm; });
   log('train start ' + training.id + ' at ' + bpm + ' BPM');
 }
@@ -1409,6 +1468,7 @@ function clearScore() {
 function trainStopped() {
   const t = training;
   tBpmEl.disabled = false;
+  document.getElementById('tTrDown').disabled = document.getElementById('tTrUp').disabled = false;
   tMixEl.disabled = false;
   resetTrainDisplay();
   if (!t) return;
@@ -1456,7 +1516,7 @@ function sessionScore(s, mix) {
 function saveSession(id, events, bpm, mix) {
   const now = new Date();
   const entry = {
-    day: dayKey(now), at: now.toISOString(), bpm,
+    day: dayKey(now), at: now.toISOString(), bpm, tr: (training && training.transpose) || 0,
     notes: events.filter(e => e.midi !== null).map(e => [+e.dur.toFixed(4), +e.byMedian.toFixed(3), +e.byMoment.toFixed(3)]),
   };
   let kept = true;
@@ -1488,14 +1548,15 @@ function renderProgress(m) {
   box.hidden = !h.length;
   if (!h.length) return;
   const mix = m.id === (training && training.id) ? currentMix() : (m.scoreMix || 0);
-  const pts = h.map(s => ({ day: s.day, t: dayDate(s.day).getTime(), score: sessionScore(s, mix), bpm: s.bpm }));
+  const pts = h.map(s => ({ day: s.day, t: dayDate(s.day).getTime(), score: sessionScore(s, mix), bpm: s.bpm, tr: s.tr || 0 }));
+  const trText = tr => tr ? ' · ' + (tr > 0 ? '+' : '') + tr : '';
 
   // Session list (also the chart's table view), newest first, with the change from the day before.
   const ul = document.getElementById('pList');
   ul.textContent = '';
   for (let k = pts.length - 1; k >= 0; k--) {
     const li = document.createElement('li');
-    const cells = [['d', fmtDay(pts[k].day)], ['s', Math.round(pts[k].score * 100) + '%'], ['c', ''], ['b', pts[k].bpm + ' BPM']];
+    const cells = [['d', fmtDay(pts[k].day)], ['s', Math.round(pts[k].score * 100) + '%'], ['c', ''], ['b', pts[k].bpm + ' BPM' + trText(pts[k].tr)]];
     if (k > 0) {
       const diff = Math.round(pts[k].score * 100) - Math.round(pts[k - 1].score * 100);
       cells[2][1] = diff > 0 ? '▲ ' + diff : diff < 0 ? '▼ ' + -diff : '=';
@@ -1543,7 +1604,7 @@ function renderProgress(m) {
     dots.forEach((d, j) => d.setAttribute('r', j === k ? 6 : (pts.length > 40 ? 3 : 4)));
     tip.textContent = '';
     const b = document.createElement('b'); b.textContent = Math.round(p.score * 100) + '%';
-    tip.append(b, document.createElement('br'), document.createTextNode(fmtDay(p.day) + ' · ' + p.bpm + ' BPM'));
+    tip.append(b, document.createElement('br'), document.createTextNode(fmtDay(p.day) + ' · ' + p.bpm + ' BPM' + trText(p.tr)));
     tip.hidden = false;
     const scale = svg.clientWidth / W;
     const left = Math.max(60, Math.min(svg.clientWidth - 60, x(p.t) * scale));
