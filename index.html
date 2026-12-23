@@ -13,7 +13,32 @@
   #cents { color: #aaa; margin-top: 6px; }
   #bar { position: relative; height: 18px; max-width: 420px; margin: 20px auto; background: #333; border-radius: 9px; }
   #needle { position: absolute; top: 0; left: 50%; width: 4px; height: 100%; background: #6f6; border-radius: 2px; transition: left 0.08s; }
+  #version { color: #666; font-size: 0.8rem; margin-top: 14px; }
+  #logbox { text-align: left; margin: 20px auto 0; max-width: 600px; }
+  #logbox .tools { display: flex; gap: 8px; margin-bottom: 6px; }
+  #logbox .tools button { font-size: 0.85rem; padding: 6px 14px; background: #333; }
+  #log { background: #000; color: #8f8; font: 12px/1.4 ui-monospace, Menlo, monospace; padding: 8px; height: 40vh; overflow-y: auto; white-space: pre-wrap; word-break: break-word; border-radius: 6px; }
+  #log .err { color: #f77; }
 </style>
+<script>
+// On-screen log, set up first so it also catches errors in the main script.
+const APP_VERSION = '__VERSION__';
+const logLines = [];
+function log(msg, isErr) {
+  const t = new Date().toISOString().slice(11, 23);
+  const line = t + ' ' + msg;
+  logLines.push(line);
+  const el = document.getElementById('log');
+  if (!el) return;
+  const div = document.createElement('div');
+  if (isErr) div.className = 'err';
+  div.textContent = line;
+  el.appendChild(div);
+  el.scrollTop = el.scrollHeight;
+}
+window.addEventListener('error', e => log('ERROR ' + e.message + ' @' + e.lineno + ':' + e.colno, true));
+window.addEventListener('unhandledrejection', e => log('UNHANDLED ' + (e.reason && (e.reason.name + ': ' + e.reason.message) || e.reason), true));
+</script>
 </head>
 <body>
 <button id="rec">Record</button>
@@ -21,6 +46,11 @@
 <div id="note">–</div>
 <div id="bar"><div id="needle"></div></div>
 <div id="cents">Sing something</div>
+<div id="version"></div>
+<div id="logbox">
+  <div class="tools"><button id="copylog">Copy log</button><button id="clearlog">Clear</button></div>
+  <div id="log"></div>
+</div>
 
 <script>
 const NAMES = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
@@ -61,9 +91,19 @@ function describe(hz) {
   return { name, cents };
 }
 
+let lastLogAt = 0, frames = 0;
 function loop() {
   analyser.getFloatTimeDomainData(buf);
   const hz = detectPitch(buf, ctx.sampleRate);
+  frames++;
+  const now = performance.now();
+  if (now - lastLogAt > 1000) {
+    let peak = 0;
+    for (let i = 0; i < buf.length; i++) peak = Math.max(peak, Math.abs(buf[i]));
+    log('frames=' + frames + ' ctx=' + ctx.state + ' rms=' + lastRms.toFixed(4) + ' peak=' + peak.toFixed(4) + ' hz=' + (hz > 0 ? hz.toFixed(1) : 'none'));
+    lastLogAt = now;
+    frames = 0;
+  }
   if (hz > 0) {
     const { name, cents } = describe(hz);
     freqEl.textContent = hz.toFixed(1) + ' Hz';
@@ -79,15 +119,28 @@ function loop() {
 }
 
 async function start() {
+  log('start()');
   // Create and resume the AudioContext inside the tap, before any await,
   // otherwise iOS Safari leaves it suspended and the analyser only sees silence.
   ctx = new (window.AudioContext || window.webkitAudioContext)();
+  log('AudioContext created, state=' + ctx.state + ' sampleRate=' + ctx.sampleRate);
+  ctx.onstatechange = () => log('AudioContext state -> ' + (ctx && ctx.state));
   const resumed = ctx.resume();
+  log('getUserMedia…');
   // Phone voice processing (noise suppression, auto gain) can mute or distort singing.
   stream = await navigator.mediaDevices.getUserMedia({
     audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
   });
+  const track = stream.getAudioTracks()[0];
+  log('mic ok: ' + (track ? track.label + ' enabled=' + track.enabled + ' muted=' + track.muted + ' state=' + track.readyState : 'NO AUDIO TRACK'));
+  if (track) {
+    if (track.getSettings) log('track settings: ' + JSON.stringify(track.getSettings()));
+    track.onmute = () => log('track muted', true);
+    track.onunmute = () => log('track unmuted');
+    track.onended = () => log('track ended', true);
+  }
   await resumed;
+  log('resumed, state=' + ctx.state);
   source = ctx.createMediaStreamSource(stream);
   analyser = ctx.createAnalyser();
   analyser.fftSize = 2048;
@@ -95,10 +148,13 @@ async function start() {
   source.connect(analyser);
   btn.textContent = 'Stop';
   btn.classList.add('recording');
+  log('analyser connected, fftSize=' + analyser.fftSize);
+  lastLogAt = 0;
   loop();
 }
 
 function stop() {
+  log('stop()');
   cancelAnimationFrame(rafId);
   if (stream) stream.getTracks().forEach(t => t.stop());
   if (ctx) ctx.close();
@@ -112,8 +168,25 @@ function stop() {
 }
 
 btn.addEventListener('click', () => {
-  if (ctx) stop(); else start().catch(err => { stop(); centsEl.textContent = 'Microphone error: ' + err.message; });
+  log('tap Record/Stop (ctx ' + (ctx ? 'set' : 'null') + ')');
+  if (ctx) stop(); else start().catch(err => {
+    log('start failed: ' + err.name + ': ' + err.message, true);
+    stop();
+    centsEl.textContent = 'Microphone error: ' + err.message;
+  });
 });
+
+document.getElementById('version').textContent = 'Version ' + APP_VERSION;
+for (const l of logLines) { const d = document.createElement('div'); d.textContent = l; document.getElementById('log').appendChild(d); }
+document.getElementById('copylog').addEventListener('click', () => {
+  const text = 'Version ' + APP_VERSION + '\n' + logLines.join('\n');
+  (navigator.clipboard ? navigator.clipboard.writeText(text) : Promise.reject(new Error('no clipboard')))
+    .then(() => log('log copied'), e => log('copy failed: ' + e.message, true));
+});
+document.getElementById('clearlog').addEventListener('click', () => { logLines.length = 0; document.getElementById('log').textContent = ''; });
+log('loaded, version ' + APP_VERSION);
+log('userAgent: ' + navigator.userAgent);
+log('secureContext=' + window.isSecureContext + ' mediaDevices=' + !!navigator.mediaDevices + ' getUserMedia=' + !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia) + ' AudioContext=' + !!(window.AudioContext || window.webkitAudioContext));
 </script>
 </body>
 </html>
