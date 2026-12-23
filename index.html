@@ -32,6 +32,12 @@
   button.recording { background: #555; }
   #controls { display: flex; gap: 12px; justify-content: center; align-items: center; flex-wrap: wrap; }
   #controls label { color: #aaa; }
+  .switch { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+  .switch input { width: 20px; height: 20px; accent-color: #9ad; }
+  #beatDots { display: flex; gap: 8px; justify-content: center; margin-top: 8px; height: 10px; }
+  #beatDots span { width: 10px; height: 10px; border-radius: 50%; background: #333; }
+  #beatDots span.on { background: #9ad; }
+  #beatDots span.on.down { background: #fc6; }
   #bpm { width: 4.5em; font-size: 1.1rem; padding: 8px; border-radius: 8px; border: 1px solid #444; background: #222; color: #eee; text-align: center; }
   #recSettings { max-width: 420px; margin: 14px auto 0; text-align: left; background: #1b1b1b; border: 1px solid #333; border-radius: 8px; }
   #recSettings summary { padding: 10px 12px; cursor: pointer; color: #ddd; }
@@ -133,6 +139,7 @@ window.addEventListener('unhandledrejection', e => log('UNHANDLED ' + (e.reason 
 <section id="view-record" class="view">
 <div id="controls">
   <label for="bpm">Tempo</label><input id="bpm" type="number" min="30" max="240" value="80"><label>BPM</label>
+  <label class="switch"><input id="metro" type="checkbox"> Metronome</label>
   <button id="rec">Record</button>
 </div>
 <details id="recSettings">
@@ -151,6 +158,7 @@ window.addEventListener('unhandledrejection', e => log('UNHANDLED ' + (e.reason 
     <button id="rsReset" class="small">Reset to defaults</button>
   </div>
 </details>
+<div id="beatDots"><span></span><span></span><span></span><span></span></div>
 <div id="status"></div>
 <div id="freq">–</div>
 <div id="note">–</div>
@@ -301,10 +309,11 @@ function click(time, accent) {
   osc.stop(time + 0.04);
 }
 
-// Look-ahead scheduler. Beats -beatsPerBar..-1 are the count-in bar; beat 0 is where the melody starts.
+// Look-ahead scheduler. In training, beats -beatsPerBar..-1 are the count-in bar and beat 0 starts the tune.
+// On the Record screen the beat runs from t0 for as long as it listens; the Metronome switch mutes it.
 function scheduleClicks() {
   while (t0 + nextClickBeat * beatDur < ctx.currentTime + 0.15) {
-    click(t0 + nextClickBeat * beatDur, ((nextClickBeat % beatsPerBar) + beatsPerBar) % beatsPerBar === 0);
+    if (mode !== 'listen' || metroEl.checked) click(t0 + nextClickBeat * beatDur, ((nextClickBeat % beatsPerBar) + beatsPerBar) % beatsPerBar === 0);
     nextClickBeat++;
   }
 }
@@ -318,16 +327,36 @@ function loop() {
   const t = ctx.currentTime - buf.length / ctx.sampleRate / 2 - latency;
   const beat = (t - t0) / beatDur;
   if (mode === 'train') trainFrame(beat, hz);
-  else recordFrame(t, beat, hz);
+  else listenFrame(t, hz);
   if (ctx) rafId = requestAnimationFrame(loop);
 }
 
-function recordFrame(t, beat, hz) {
-  if (beat >= 0) frames.push({ t, m: hz > 0 ? hzToMidi(hz) : null });
+// ---------- Record screen: always listening, recording starts on the next bar ----------
 
-  if (beat < -BEATS_PER_BAR) statusEl.textContent = 'Get ready…';
-  else if (beat < 0) statusEl.textContent = 'Count-in ' + (Math.floor(beat + BEATS_PER_BAR) + 1);
-  else statusEl.textContent = 'Bar ' + (Math.floor(beat / BEATS_PER_BAR) + 1) + ' · beat ' + (Math.floor(beat) % BEATS_PER_BAR + 1);
+let recT0 = null;   // time of the recording's first downbeat while recording, else null
+const beatDots = [...document.querySelectorAll('#beatDots span')];
+
+function listenFrame(t, hz) {
+  // Beat the singer hears now (clicks are scheduled on ctx time), for the dots and the countdown.
+  const heard = (ctx.currentTime - (ctx.outputLatency || 0) - t0) / beatDur;
+  const inBar = ((Math.floor(heard) % BEATS_PER_BAR) + BEATS_PER_BAR) % BEATS_PER_BAR;
+  beatDots.forEach((d, k) => { d.classList.toggle('on', k === inBar); d.classList.toggle('down', k === 0); });
+
+  if (recT0 !== null) {
+    const beat = (t - recT0) / beatDur;
+    if (beat >= 0) frames.push({ t, m: hz > 0 ? hzToMidi(hz) : null });
+    const left = (recT0 - ctx.currentTime + (ctx.outputLatency || 0)) / beatDur; // beats until the heard downbeat
+    if (left > 0) {
+      // Count-in in time with the clicks: 1 2 3 4, then sing.
+      const n = BEATS_PER_BAR - Math.floor(left - 1e-6);
+      statusEl.textContent = n < 1 ? 'Get ready…' : 'Count-in ' + n;
+    }
+    else statusEl.textContent = '● Recording · bar ' + (Math.floor(Math.max(0, beat) / BEATS_PER_BAR) + 1) + ' · beat ' + (Math.floor(Math.max(0, beat)) % BEATS_PER_BAR + 1);
+  } else if (ctx.state !== 'running') {
+    statusEl.textContent = 'Tap anywhere to start listening';
+  } else {
+    statusEl.textContent = 'Listening';
+  }
 
   if (hz > 0) {
     const { name, cents } = describe(hz);
@@ -345,7 +374,7 @@ function recordFrame(t, beat, hz) {
 async function start(m) {
   log('start(' + m + ')');
   mode = m;
-  const field = m === 'train' ? tBpmEl : bpmEl;
+  const field = m === 'train' ? tBpmEl : bpmEl; // 'listen' = Record screen
   bpm = Math.max(30, Math.min(240, Number(field.value) || 80));
   field.value = bpm;
   beatDur = 60 / bpm;
@@ -373,8 +402,10 @@ async function start(m) {
     track.onunmute = () => log('track unmuted');
     track.onended = () => log('track ended', true);
   }
-  await resumed;
-  log('resumed, state=' + c.state);
+  // Without a tap the browser may keep the context suspended; don't wait forever (Record screen asks for a tap).
+  await Promise.race([resumed, new Promise(r => setTimeout(r, 400))]);
+  log('resume: state=' + c.state);
+  if (ctx !== c) { stream.getTracks().forEach(t => t.stop()); throw new Error('stopped while starting'); }
   source = c.createMediaStreamSource(stream);
   analyser = c.createAnalyser();
   analyser.fftSize = 2048;
@@ -384,23 +415,88 @@ async function start(m) {
   log('analyser connected; bpm=' + bpm + ' latency=' + latency.toFixed(3) + 's (out=' + (c.outputLatency || 0).toFixed(3) + ' base=' + (c.baseLatency || 0).toFixed(3) + ' in=' + inLatency.toFixed(3) + ')');
 
   frames = [];
-  t0 = c.currentTime + 0.3 + beatsPerBar * beatDur; // one count-in bar
-  nextClickBeat = -beatsPerBar;
+  if (m === 'train') {
+    t0 = c.currentTime + 0.3 + beatsPerBar * beatDur; // one count-in bar
+    nextClickBeat = -beatsPerBar;
+  } else {
+    t0 = c.currentTime + 0.1; // the beat grid starts now and runs while listening
+    nextClickBeat = 0;
+    recT0 = null;
+  }
   scheduleClicks();
   metroTimer = setInterval(scheduleClicks, 25);
 
   if (m === 'train') trainStarted();
-  else {
-    resultEl.style.display = 'none';
-    document.getElementById('recSettings').setAttribute('aria-disabled', 'true');
-    btn.textContent = 'Stop';
-    btn.classList.add('recording');
-  }
   loop();
 }
 
+// Record tapped while listening: start on the next downbeat, at least one beat away.
+function beginRecording() {
+  const now = (ctx.currentTime - t0) / beatDur;
+  let k = Math.ceil(now / BEATS_PER_BAR) * BEATS_PER_BAR;
+  if (k - now < 1) k += BEATS_PER_BAR;
+  recT0 = t0 + k * beatDur;
+  frames = [];
+  resultEl.style.display = 'none';
+  document.getElementById('recSettings').setAttribute('aria-disabled', 'true');
+  bpmEl.disabled = true;
+  btn.textContent = 'Stop';
+  btn.classList.add('recording');
+  log('recording from beat ' + k + ' (in ' + (recT0 - ctx.currentTime).toFixed(2) + ' s), bpm=' + bpm + ', metronome ' + (metroEl.checked ? 'on' : 'off'));
+}
+
+// Stop tapped (or the screen/app was left): convert what was sung, keep listening.
+function endRecording() {
+  const fr = frames, start = recT0;
+  recT0 = null;
+  frames = null;
+  document.getElementById('recSettings').removeAttribute('aria-disabled');
+  bpmEl.disabled = false;
+  btn.textContent = 'Record';
+  btn.classList.remove('recording');
+  log('recording stopped');
+  if (fr && fr.length) showResult(fr, start);
+}
+
+let listenStarting = null;
+let pendingRecord = false; // Record tapped before the mic was ready
+function startListening() {
+  if (ctx || listenStarting) return listenStarting;
+  listenStarting = start('listen')
+    .catch(err => {
+      log('listening failed: ' + err.name + ': ' + err.message, true);
+      if (mode === 'listen') stop();
+      if (err.message !== 'stopped while starting') centsEl.textContent = 'Microphone error: ' + err.message + ' · tap Record to try again';
+    })
+    .finally(() => { listenStarting = null; });
+  return listenStarting;
+}
+
+// Browsers keep sound off until a tap: the first tap anywhere wakes the audio up.
+document.addEventListener('pointerdown', () => { if (ctx && ctx.state === 'suspended') ctx.resume(); }, true);
+
+// Tempo changed while listening: restart the beat grid at the new tempo.
+bpmEl.addEventListener('change', () => {
+  const v = Math.max(30, Math.min(240, Number(bpmEl.value) || 80));
+  bpmEl.value = v;
+  if (mode === 'listen' && !listenStarting && recT0 === null) {
+    bpm = v; beatDur = 60 / v;
+    t0 = ctx.currentTime + 0.1; nextClickBeat = 0;
+    log('tempo ' + v + ' BPM');
+  }
+});
+
+const METRO_KEY = 'voice-score.metronome';
+const metroEl = document.getElementById('metro');
+metroEl.checked = localStorage.getItem(METRO_KEY) !== 'off';
+metroEl.addEventListener('change', () => {
+  localStorage.setItem(METRO_KEY, metroEl.checked ? 'on' : 'off');
+  log('metronome ' + (metroEl.checked ? 'on' : 'off'));
+});
+
 function stop() {
   log('stop()');
+  if (mode === 'listen' && recT0 !== null) endRecording();
   cancelAnimationFrame(rafId);
   clearInterval(metroTimer);
   if (stream) stream.getTracks().forEach(t => t.stop());
@@ -410,17 +506,11 @@ function stop() {
   const m = mode;
   mode = null;
   if (m === 'train') { trainStopped(); return; }
-  document.getElementById('recSettings').removeAttribute('aria-disabled');
-  btn.textContent = 'Record';
-  btn.classList.remove('recording');
   statusEl.textContent = '';
+  beatDots.forEach(d => d.classList.remove('on'));
   freqEl.textContent = '–';
   noteEl.textContent = '–';
   centsEl.textContent = 'Sing something';
-  if (frames && frames.length) {
-    showResult(frames);
-    frames = null;
-  }
 }
 
 // ---------- Melody -> notes ----------
@@ -634,15 +724,15 @@ function convert(rec, st) {
   return toAbc(qnotes, triplet, st, rec.bpm);
 }
 
-function showResult(frames) {
-  lastRec = { frames, t0, beatDur, bpm };
+function showResult(frames, recStart = t0) {
+  lastRec = { frames, t0: recStart, beatDur, bpm };
   const st = recSettings();
   log('settings: ' + JSON.stringify(st));
   const abc = convert(lastRec, st);
   resultEl.style.display = 'block';
   savedEl.textContent = '';
   openSavedBtn.style.display = 'none';
-  abcEl.textContent = abc || 'No notes detected. Start singing after the four count-in clicks.';
+  abcEl.textContent = abc || 'No notes detected. Start singing when the countdown reaches the first beat.';
   if (!abc) return;
   log('ABC:\n' + abc);
   try {
@@ -662,7 +752,7 @@ function showResult(frames) {
 // Settings changed after a recording: redo its notation and update the saved melody,
 // unless that melody was edited, renamed or deleted since.
 function reconvertLast() {
-  if (!lastRec || !lastSavedId || mode) return;
+  if (!lastRec || !lastSavedId || recT0 !== null || mode === 'train') return;
   const m = loadMelodies().find(x => x.id === lastSavedId);
   if (!m || m.abc !== lastRec.savedAbc) { log('settings changed; last recording not redone (melody changed since)'); return; }
   const abc = convert(lastRec, recSettings());
@@ -1333,22 +1423,39 @@ function route() {
     }
   }
   lastHash = h;
-  let view = 'record';
-  if (h.startsWith('#/melody/')) { view = 'melody'; renderDetail(decodeURIComponent(h.slice(9))); }
-  else if (h.startsWith('#/train/')) { view = 'train'; renderTrain(decodeURIComponent(h.slice(8))); }
-  else if (h === '#/melodies') { view = 'melodies'; renderList(); }
-  if (ctx && view !== mode) stop(); // leaving the recorder or the training screen ends it
+  const view = h.startsWith('#/melody/') ? 'melody' : h.startsWith('#/train/') ? 'train' : h === '#/melodies' ? 'melodies' : 'record';
+  // Leaving the Record or training screen ends it first, so a recording cut short is saved before the list is drawn.
+  if (ctx && view !== (mode === 'listen' ? 'record' : mode)) stop();
+  if (view === 'melody') renderDetail(decodeURIComponent(h.slice(9)));
+  else if (view === 'train') renderTrain(decodeURIComponent(h.slice(8)));
+  else if (view === 'melodies') renderList();
   for (const v of document.querySelectorAll('.view')) v.classList.toggle('active', v.id === 'view-' + view);
   for (const a of document.querySelectorAll('nav a')) a.classList.toggle('active', a.dataset.view === (view === 'melody' || view === 'train' ? 'melodies' : view));
+  if (view === 'record' && !document.hidden) startListening();
 }
+let currentView = () => document.querySelector('.view.active')?.id;
+
+// Leaving the app (other app, locked phone) stops the mic; coming back to the Record screen listens again.
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { if (ctx) { log('app hidden'); stop(); } }
+  else if (currentView() === 'view-record') startListening();
+});
 window.addEventListener('hashchange', route);
 
 btn.addEventListener('click', () => {
-  log('tap Record/Stop (ctx ' + (ctx ? 'set' : 'null') + ')');
-  if (ctx) stop(); else start('record').catch(err => {
-    log('start failed: ' + err.name + ': ' + err.message, true);
-    stop();
-    centsEl.textContent = 'Microphone error: ' + err.message;
+  log('tap Record/Stop (' + (mode || 'not listening') + (recT0 !== null ? ', recording' : '') + ')');
+  const ready = mode === 'listen' && !listenStarting; // mic open and the beat running
+  if (ready && recT0 !== null) { endRecording(); return; }
+  if (ready) { if (ctx.state !== 'running') ctx.resume(); beginRecording(); return; }
+  // Not listening yet (mic still starting, or it failed): a tap asks to record once it's ready; a second tap cancels.
+  pendingRecord = !pendingRecord;
+  btn.textContent = pendingRecord ? 'Stop' : 'Record';
+  btn.classList.toggle('recording', pendingRecord);
+  Promise.resolve(startListening()).then(() => {
+    if (!pendingRecord) return;
+    pendingRecord = false;
+    if (mode === 'listen' && recT0 === null) beginRecording();
+    else { btn.textContent = 'Record'; btn.classList.remove('recording'); }
   });
 });
 
