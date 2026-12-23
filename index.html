@@ -80,6 +80,17 @@
   #tAbc .n.done { color: #777; }
   #tAbc .n.cur { background: #c0392b; color: #fff; }
   #tError { color: #f77; }
+  #pcBox { margin: 6px auto 14px; text-align: left; }
+  #pcLegend { color: #9c9c9c; font-size: 0.8rem; display: flex; align-items: center; gap: 6px; margin-bottom: 4px; }
+  #pcLegend .k { display: inline-block; }
+  #pcLegend .k.band { width: 16px; height: 10px; background: #3a3a3a; border-top: 2px solid #8a8a8a; box-sizing: border-box; }
+  #pcLegend .k.dot { width: 8px; height: 8px; border-radius: 50%; background: #338ced; margin-left: 10px; }
+  #pcRow { display: flex; background: #1b1b1b; border: 1px solid #333; border-radius: 6px; overflow: hidden; }
+  #pcAxis { display: block; flex: none; }
+  #pcWrap { position: relative; overflow-x: auto; flex: 1; min-width: 0; }
+  #pcCanvas { display: block; touch-action: pan-x; }
+  #pcCanvas:focus { outline: 1px solid #9ad; }
+  #pcTip { position: absolute; top: 4px; pointer-events: none; background: #2a2a2a; border: 1px solid #474747; border-radius: 6px; padding: 5px 8px; font-size: 0.8rem; color: #efefef; white-space: nowrap; transform: translateX(-50%); }
   #tMixBox { margin: 14px auto 0; max-width: 360px; color: #aaa; font-size: 0.85rem; }
   #tMixRow { display: flex; align-items: center; gap: 8px; margin-top: 4px; }
   #tMix { flex: 1; min-width: 0; accent-color: #9ad; }
@@ -224,6 +235,10 @@ window.addEventListener('unhandledrejection', e => log('UNHANDLED ' + (e.reason 
     <div id="tTarget"><small>Target</small><span id="tTargetNote">–</span></div>
     <div id="tYou"><small>You</small><span id="tYouNote">–</span></div>
     <div id="tBar"><div id="tNeedle"></div></div>
+    <div id="pcBox">
+      <div id="pcLegend"><span class="k band"></span>Target ±50¢<span class="k dot"></span>Your pitch</div>
+      <div id="pcRow"><canvas id="pcAxis" aria-hidden="true"></canvas><div id="pcWrap"><canvas id="pcCanvas" tabindex="0" aria-label="Pitch over time: target notes and your pitch"></canvas><div id="pcTip" hidden></div></div></div>
+    </div>
     <p id="tError"></p>
     <div id="tScoreBox" hidden>
       <div id="tScore"></div>
@@ -1123,8 +1138,11 @@ function renderTrain(id) {
   const parsed = parseAbc(m.abc);
   tErrorEl.textContent = parsed.error || '';
   tStartBtn.disabled = !!parsed.error;
+  document.getElementById('pcBox').hidden = !!parsed.error;
+  pcTip.hidden = true;
   if (parsed.error) { training = null; tAbcEl.textContent = m.abc; log('train: ' + parsed.error, true); return; }
-  training = { id, ...parsed, cur: -1, completed: false };
+  training = { id, ...parsed, cur: -1, completed: false, pitch: [] };
+  requestAnimationFrame(() => drawPitchChart(null));
   // Tune lines (header left out) with a span around every note and rest, so the current one can be highlighted.
   const marks = [];
   parsed.events.forEach((ev, k) => ev.ranges.forEach(([a, b]) => marks.push([a, b, k])));
@@ -1187,6 +1205,7 @@ function trainFrame(beat, hz) {
   if (hz > 0) {
     const sung = hzToMidi(hz);
     if (beat >= 0 && ev.midi !== null) ev.sung.push(sung);
+    if (beat >= 0 && beat <= t.totalBeats) t.pitch.push({ b: beat, m: sung });
     if (ev.midi === null) {
       tYouEl.textContent = describe(hz).name;
       tNeedle.style.left = '50%';
@@ -1200,11 +1219,129 @@ function trainFrame(beat, hz) {
   } else {
     tYouEl.textContent = '–';
   }
+  drawPitchChart(beat);
   if (beat >= t.totalBeats + 0.25) { t.completed = true; stop(); }
 }
 
+// ---------- Live pitch chart (training): target notes as bands, every pitch reading as a dot ----------
+
+const PC = { h: 210, axisW: 34, padL: 4, padR: 10, padT: 8, padB: 18, pxPerBeat: 40,
+  surface: '#1b1b1b', grid: '#262626', bar: '#474747', ink2: '#9c9c9c', band: '#3a3a3a', bandCur: '#4a4a4a', center: '#8a8a8a', dot: '#338ced', head: '#efefef' };
+const pcCanvas = document.getElementById('pcCanvas');
+const pcWrap = document.getElementById('pcWrap');
+const pcTip = document.getElementById('pcTip');
+let pcGeom = null;
+
+function drawPitchChart(playBeat) {
+  const t = training;
+  if (!t || !t.events) return;
+  const notes = t.events.filter(e => e.midi !== null);
+  const lo = Math.min(...notes.map(e => e.midi)) - 3, hi = Math.max(...notes.map(e => e.midi)) + 3;
+  const wrapW = pcWrap.clientWidth || 360;
+  const W = Math.max(wrapW, PC.padL + PC.padR + t.totalBeats * PC.pxPerBeat), H = PC.h;
+  const dpr = window.devicePixelRatio || 1;
+  if (pcCanvas.width !== Math.round(W * dpr) || pcCanvas.height !== Math.round(H * dpr)) {
+    pcCanvas.width = Math.round(W * dpr); pcCanvas.height = Math.round(H * dpr);
+    pcCanvas.style.width = W + 'px'; pcCanvas.style.height = H + 'px';
+  }
+  const g = pcCanvas.getContext('2d');
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const x = b => PC.padL + b / t.totalBeats * (W - PC.padL - PC.padR);
+  const y = m => PC.padT + (hi - m) / (hi - lo) * (H - PC.padT - PC.padB);
+  pcGeom = { x, y, lo, hi, W, H };
+  g.fillStyle = PC.surface; g.fillRect(0, 0, W, H);
+
+  // Semitone grid. Note names go on a separate axis strip that doesn't scroll with the chart.
+  for (let m = Math.ceil(lo); m <= hi; m++) { g.fillStyle = PC.grid; g.fillRect(PC.padL, Math.round(y(m)), W - PC.padL - PC.padR, 1); }
+  const axis = document.getElementById('pcAxis');
+  if (axis.width !== Math.round(PC.axisW * dpr) || axis.height !== Math.round(H * dpr)) {
+    axis.width = Math.round(PC.axisW * dpr); axis.height = Math.round(H * dpr);
+    axis.style.width = PC.axisW + 'px'; axis.style.height = H + 'px';
+  }
+  const ga = axis.getContext('2d');
+  ga.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ga.fillStyle = PC.surface; ga.fillRect(0, 0, PC.axisW, H);
+  ga.font = '10px system-ui, sans-serif'; ga.textAlign = 'right'; ga.textBaseline = 'middle'; ga.fillStyle = PC.ink2;
+  const step = hi - lo > 24 ? 3 : 1; // natural notes; every 3rd when the range is wide
+  for (let m = Math.ceil(lo); m <= hi; m++) {
+    const natural = ![1, 3, 6, 8, 10].includes(((m % 12) + 12) % 12);
+    if (natural && (m - Math.ceil(lo)) % step === 0) ga.fillText(midiName(m), PC.axisW - 4, y(m));
+  }
+  // Bar lines and bar numbers.
+  g.textAlign = 'left'; g.textBaseline = 'alphabetic';
+  for (let b = 0, bar = 1; b <= t.totalBeats + 1e-6; b += t.beatsPerBar, bar++) {
+    g.fillStyle = PC.bar; g.fillRect(Math.round(x(b)), PC.padT, 1, H - PC.padT - PC.padB);
+    if (b < t.totalBeats - 1e-6) { g.fillStyle = PC.ink2; g.fillText(String(bar), x(b) + 3, H - 5); }
+  }
+  // Target notes: a ±50-cent band with a centre line; the current note is lighter.
+  t.events.forEach((e, k) => {
+    if (e.midi === null) return;
+    const x0 = x(e.start) + 1, x1 = x(e.start + e.dur) - 1;
+    g.fillStyle = k === t.cur && playBeat !== null ? PC.bandCur : PC.band;
+    g.fillRect(x0, y(e.midi + 0.5), Math.max(1, x1 - x0), y(e.midi - 0.5) - y(e.midi + 0.5));
+    g.fillStyle = PC.center; g.fillRect(x0, Math.round(y(e.midi)) - 1, Math.max(1, x1 - x0), 2);
+  });
+  // Every pitch reading. Readings outside the range sit on the edge.
+  g.fillStyle = PC.dot;
+  for (const p of t.pitch) {
+    const yy = Math.max(PC.padT, Math.min(H - PC.padB, y(p.m)));
+    g.beginPath(); g.arc(x(p.b), yy, 1.8, 0, 2 * Math.PI); g.fill();
+  }
+  // Playhead while singing; keep it in view when the chart is wider than the screen.
+  if (playBeat !== null && playBeat >= 0) {
+    const px = x(Math.min(playBeat, t.totalBeats));
+    g.fillStyle = PC.head; g.fillRect(Math.round(px), PC.padT, 1, H - PC.padT - PC.padB);
+    if (W > wrapW && (px < pcWrap.scrollLeft + wrapW * 0.2 || px > pcWrap.scrollLeft + wrapW * 0.6)) pcWrap.scrollLeft = px - wrapW / 3;
+  }
+}
+
+// Tap / hover after a session: crosshair + reading at that instant.
+function showPitchTip(clientX) {
+  const t = training;
+  if (!t || !pcGeom || mode === 'train' || !t.pitch.length) return;
+  const r = pcCanvas.getBoundingClientRect();
+  const px = clientX - r.left;
+  let best = t.pitch[0];
+  for (const p of t.pitch) if (Math.abs(pcGeom.x(p.b) - px) < Math.abs(pcGeom.x(best.b) - px)) best = p;
+  showPitchTipAt(best);
+}
+function showPitchTipAt(p) {
+  const t = training;
+  drawPitchChart(null);
+  const g = pcCanvas.getContext('2d');
+  const cx = pcGeom.x(p.b);
+  g.fillStyle = PC.head; g.fillRect(Math.round(cx), PC.padT, 1, pcGeom.H - PC.padT - PC.padB);
+  g.strokeStyle = PC.surface; g.lineWidth = 2; g.fillStyle = PC.dot;
+  g.beginPath(); g.arc(cx, Math.max(PC.padT, Math.min(pcGeom.H - PC.padB, pcGeom.y(p.m))), 4.5, 0, 2 * Math.PI); g.fill(); g.stroke();
+  const ev = t.events.find(e => p.b >= e.start && p.b < e.start + e.dur) || t.events[t.events.length - 1];
+  const where = 'Bar ' + (Math.floor(p.b / t.beatsPerBar) + 1) + ' · beat ' + (Math.floor(p.b) % t.beatsPerBar + 1);
+  const sung = midiName(Math.round(p.m));
+  const off = ev.midi === null ? '' : ' (' + ((p.m - ev.midi) * 100 >= 0 ? '+' : '') + Math.round((p.m - ev.midi) * 100) + '¢)';
+  pcTip.textContent = where + ' · target ' + (ev.midi === null ? 'rest' : midiName(ev.midi)) + ' · you ' + sung + off;
+  pcTip.hidden = false;
+  const left = cx - pcWrap.scrollLeft;
+  pcTip.style.left = Math.max(110, Math.min(pcWrap.clientWidth - 110, left)) + pcWrap.scrollLeft + 'px';
+  pcGeom.tipIndex = t.pitch.indexOf(p);
+}
+function hidePitchTip() { pcTip.hidden = true; if (pcGeom) pcGeom.tipIndex = undefined; if (training && mode !== 'train') drawPitchChart(null); }
+pcCanvas.addEventListener('pointermove', e => showPitchTip(e.clientX));
+pcCanvas.addEventListener('pointerdown', e => showPitchTip(e.clientX));
+pcCanvas.addEventListener('pointerleave', () => { if (mode !== 'train') hidePitchTip(); });
+pcCanvas.addEventListener('keydown', e => {
+  const t = training;
+  if (!t || mode === 'train' || !t.pitch.length) return;
+  const i = pcGeom && pcGeom.tipIndex !== undefined ? pcGeom.tipIndex : -1;
+  const stepN = Math.max(1, Math.round(t.pitch.length / 100));
+  if (e.key === 'ArrowRight') showPitchTipAt(t.pitch[Math.min(t.pitch.length - 1, i + stepN)]);
+  else if (e.key === 'ArrowLeft') showPitchTipAt(t.pitch[Math.max(0, (i < 0 ? t.pitch.length : i) - stepN)]);
+  else if (e.key === 'Escape') hidePitchTip();
+});
+window.addEventListener('resize', () => { if (training && mode !== 'train') drawPitchChart(null); });
+
 function trainStarted() {
   clearScore();
+  training.pitch = [];
+  hidePitchTip();
   training.scored = false;
   tMixEl.disabled = true;
   for (const ev of training.events) ev.sung = [];
@@ -1275,6 +1412,7 @@ function trainStopped() {
   tMixEl.disabled = false;
   resetTrainDisplay();
   if (!t) return;
+  drawPitchChart(null); // final picture without the playhead; tap/hover reads any instant
   if (t.completed) {
     updateMelody(t.id, (list, i) => { list[i].lastTrained = new Date().toISOString(); list[i].trainBpm = bpm; });
     tStatusEl.textContent = 'Done';
