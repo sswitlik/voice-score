@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Voice pitch prototype</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; padding: 24px; background: #111; color: #eee; text-align: center; }
+  button { font-size: 1.2rem; padding: 14px 28px; border-radius: 999px; border: none; background: #c0392b; color: #fff; cursor: pointer; }
+  button.recording { background: #555; }
+  #freq { font-size: 3.5rem; font-variant-numeric: tabular-nums; margin: 24px 0 4px; }
+  #note { font-size: 1.6rem; color: #9ad; }
+  #cents { color: #aaa; margin-top: 6px; }
+  #bar { position: relative; height: 18px; max-width: 420px; margin: 20px auto; background: #333; border-radius: 9px; }
+  #needle { position: absolute; top: 0; left: 50%; width: 4px; height: 100%; background: #6f6; border-radius: 2px; transition: left 0.08s; }
+</style>
+</head>
+<body>
+<button id="rec">Record</button>
+<div id="freq">–</div>
+<div id="note">–</div>
+<div id="bar"><div id="needle"></div></div>
+<div id="cents">Sing something</div>
+
+<script>
+const NAMES = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+const btn = document.getElementById('rec');
+const freqEl = document.getElementById('freq');
+const noteEl = document.getElementById('note');
+const centsEl = document.getElementById('cents');
+const needle = document.getElementById('needle');
+
+let ctx, stream, source, analyser, buf, rafId;
+
+// Autocorrelation pitch detection. Returns Hz or -1 if no clear pitch.
+function detectPitch(data, sampleRate) {
+  let rms = 0;
+  for (let i = 0; i < data.length; i++) rms += data[i] * data[i];
+  rms = Math.sqrt(rms / data.length);
+  if (rms < 0.01) return -1; // too quiet
+
+  const minLag = Math.floor(sampleRate / 1000); // up to 1000 Hz
+  const maxLag = Math.floor(sampleRate / 70);   // down to 70 Hz
+  let bestLag = -1, bestCorr = 0;
+  for (let lag = minLag; lag <= maxLag; lag++) {
+    let corr = 0;
+    for (let i = 0; i + lag < data.length; i++) corr += data[i] * data[i + lag];
+    if (corr > bestCorr) { bestCorr = corr; bestLag = lag; }
+  }
+  if (bestLag < 0 || bestCorr / data.length < 0.2 * rms * rms) return -1;
+  return sampleRate / bestLag;
+}
+
+// Nearest note and deviation in cents (A4 = 440 Hz, MIDI 69)
+function describe(hz) {
+  const midi = 69 + 12 * Math.log2(hz / 440);
+  const nearest = Math.round(midi);
+  const cents = Math.round((midi - nearest) * 100);
+  const name = NAMES[((nearest % 12) + 12) % 12] + (Math.floor(nearest / 12) - 1);
+  return { name, cents };
+}
+
+function loop() {
+  analyser.getFloatTimeDomainData(buf);
+  const hz = detectPitch(buf, ctx.sampleRate);
+  if (hz > 0) {
+    const { name, cents } = describe(hz);
+    freqEl.textContent = hz.toFixed(1) + ' Hz';
+    noteEl.textContent = name;
+    centsEl.textContent = (cents >= 0 ? '+' : '') + cents + ' cents';
+    needle.style.left = (50 + Math.max(-50, Math.min(50, cents))) + '%';
+  } else {
+    freqEl.textContent = '–';
+    noteEl.textContent = '–';
+    centsEl.textContent = 'Sing something';
+  }
+  rafId = requestAnimationFrame(loop);
+}
+
+async function start() {
+  stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  ctx = new (window.AudioContext || window.webkitAudioContext)();
+  source = ctx.createMediaStreamSource(stream);
+  analyser = ctx.createAnalyser();
+  analyser.fftSize = 2048;
+  buf = new Float32Array(analyser.fftSize);
+  source.connect(analyser);
+  btn.textContent = 'Stop';
+  btn.classList.add('recording');
+  loop();
+}
+
+function stop() {
+  cancelAnimationFrame(rafId);
+  stream.getTracks().forEach(t => t.stop());
+  ctx.close();
+  btn.textContent = 'Record';
+  btn.classList.remove('recording');
+  freqEl.textContent = '–';
+  noteEl.textContent = '–';
+  centsEl.textContent = 'Sing something';
+}
+
+btn.addEventListener('click', () => {
+  if (ctx) stop(); else start().catch(err => { centsEl.textContent = 'Microphone error: ' + err.message; });
+});
+</script>
+</body>
+</html>
