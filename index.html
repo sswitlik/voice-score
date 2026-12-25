@@ -91,6 +91,7 @@
   #edTools { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
   #edTools button { padding: 8px 4px; }
   #edTools #edMerge, #edTools #edUndo { grid-column: span 2; }
+  #edTools #edPlay { grid-column: span 4; }
   #edError { color: #f77; font-size: 0.85rem; }
   #pcBox { margin: 6px auto 14px; text-align: left; }
   #pcLegend { color: #9c9c9c; font-size: 0.8rem; display: flex; align-items: center; gap: 6px; margin-bottom: 4px; }
@@ -228,6 +229,7 @@ window.addEventListener('unhandledrejection', e => log('UNHANDLED ' + (e.reason 
         <button id="edDup" class="small">Duplicate</button>
         <button id="edDel" class="small danger">Delete</button>
         <button id="edUndo" class="small">Undo</button>
+        <button id="edPlay" class="small primary">▶ Play</button>
       </div>
       <p id="edError"></p>
     </div>
@@ -993,7 +995,7 @@ function renderDetail(id) {
   showDirty();
   requestAnimationFrame(() => { autoGrow(); edRender(); });
 }
-dAbc.addEventListener('input', () => { autoGrow(); showDirty(); edRender(); });
+dAbc.addEventListener('input', () => { stopPlayback(); autoGrow(); showDirty(); edRender(); });
 let currentEditorId = null;
 document.getElementById('dSave').addEventListener('click', () => {
   const abc = dAbc.value;
@@ -1154,6 +1156,7 @@ function edApply(op) {
   }
   text = fixPitches(applyEdits(text, edits), intended);
   if (text === before) return;
+  stopPlayback();
   edUndo.push(before);
   dAbc.value = text;
   edSel = sel;
@@ -1217,7 +1220,7 @@ function edRender() {
   if (P.bars.length) { g.fillStyle = ED.bar; g.fillRect(Math.round(x(P.bars[P.bars.length - 1].end)), ED.padT, 1, H - ED.padT - ED.padB); }
   E.forEach((e, k) => {
     const x0 = x(e.start) + 1, w = Math.max(3, x(e.start + e.dur) - x(e.start) - 2);
-    const selected = k === edSel;
+    const selected = k === edSel || (playing && k === playing.cur);
     if (e.midi === null) { // rest: a low bar along the bottom
       g.fillStyle = selected ? ED.sel : ED.rest;
       g.fillRect(x0, H - ED.padB - 5, w, 4);
@@ -1228,6 +1231,8 @@ function edRender() {
     g.beginPath(); g.roundRect(x0, y0, w, h, 2); g.fill();
     if (e.tie) { g.fillStyle = ED.ink2; g.fillRect(x0 + w, y0 + h / 2 - 0.5, 3, 1); }
   });
+
+  if (playing && playing.beat !== null) { g.fillStyle = '#efefef'; g.fillRect(Math.round(x(playing.beat)), ED.padT, 1, H - ED.padT - ED.padB); }
 
   // Axis strip with note names.
   const axis = document.getElementById('edAxis');
@@ -1247,6 +1252,7 @@ function edRender() {
   set('edLonger', has && !ev.multi); set('edShorter', has && !ev.multi && realL(ev) > 1 + 1e-9);
   set('edMerge', has && !ev.multi && edSel < E.length - 1 && !E[edSel + 1].multi);
   set('edDup', has); set('edDel', has && E.length > 1);
+  set('edPlay', notes.length > 0);
   const step = '1/' + Math.round(1 / unitL);
   document.getElementById('edLonger').textContent = 'Longer +' + step;
   document.getElementById('edShorter').textContent = 'Shorter −' + step;
@@ -1255,7 +1261,10 @@ function edRender() {
       + ' · bar ' + (ev.bar + 1) + ' · ' + (edSel + 1) + ' of ' + E.length
     : 'Tap a note to edit it';
   // Keep the selection in view.
-  if (has) {
+  if (playing && playing.beat !== null) {
+    const px = x(playing.beat);
+    if (px < edWrap.scrollLeft || px > edWrap.scrollLeft + wrapW * 0.7) edWrap.scrollLeft = px - wrapW / 3;
+  } else if (has) {
     const px = x(ev.start);
     if (px < edWrap.scrollLeft || px > edWrap.scrollLeft + wrapW - 40) edWrap.scrollLeft = px - wrapW / 3;
   }
@@ -1272,7 +1281,11 @@ edCanvas.addEventListener('pointerdown', e => {
     const d = px < a ? a - px : px > b ? px - b : 0;
     if (d < bestD) { bestD = d; best = k; }
   });
-  if (best >= 0) { edSel = best; edRender(); }
+  if (best >= 0) {
+    edSel = best;
+    if (!playing) playPiece(best);
+    edRender();
+  }
 });
 edCanvas.addEventListener('keydown', e => {
   const map = { ArrowLeft: 'prev', ArrowRight: 'next', ArrowUp: 'up', ArrowDown: 'down', Delete: 'del', Backspace: 'del' };
@@ -1300,6 +1313,101 @@ document.getElementById('edUndo').addEventListener('click', () => {
   autoGrow(); showDirty(); edRender();
 });
 window.addEventListener('resize', () => { if (mode !== 'train' && document.getElementById('view-melody').classList.contains('active')) edRender(); });
+
+// ---------- Playback (melody screen): soft synth tone, generated in the browser ----------
+
+let playCtx = null, playing = null; // playing: { nodes, t0, spq, events, cur, beat, raf }
+
+function getPlayCtx() {
+  if (!playCtx || playCtx.state === 'closed') playCtx = new (window.AudioContext || window.webkitAudioContext)();
+  playCtx.resume().catch(() => {});
+  return playCtx;
+}
+// Seconds per quarter note from the draft's Q: (Q:1/4=100, Q:3/8=40 …), else the melody's saved tempo.
+function secondsPerQuarter(abc) {
+  const q = /^Q:\s*(?:(\d+)\/(\d+)\s*=\s*)?(\d+)/m.exec(abc);
+  if (q) {
+    const beatQ = q[1] ? (q[1] / q[2]) * 4 : 1;
+    return 60 / (Number(q[3]) * beatQ);
+  }
+  const m = loadMelodies().find(x => x.id === currentId);
+  return 60 / ((m && m.bpm) || 80);
+}
+// One soft note: sine plus a little octave, short fade in and out.
+function tone(c, midi, at, dur, out) {
+  const f = 440 * Math.pow(2, (midi - 69) / 12);
+  const g = c.createGain();
+  const att = 0.02, rel = Math.min(0.08, dur * 0.4), peak = 0.22;
+  g.gain.setValueAtTime(0, at);
+  g.gain.linearRampToValueAtTime(peak, at + att);
+  g.gain.setValueAtTime(peak, Math.max(at + att, at + dur - rel));
+  g.gain.linearRampToValueAtTime(0, at + dur);
+  g.connect(out);
+  const nodes = [g];
+  for (const [mult, amp] of [[1, 1], [2, 0.12]]) {
+    const o = c.createOscillator(), og = c.createGain();
+    o.type = 'sine'; o.frequency.value = f * mult; og.gain.value = amp;
+    o.connect(og).connect(g);
+    o.start(at); o.stop(at + dur + 0.02);
+    nodes.push(o, og);
+  }
+  return nodes;
+}
+
+function playPiece(k) {
+  const P = edParsed;
+  if (!P || P.error || !P.events[k] || P.events[k].midi === null) return;
+  const c = getPlayCtx();
+  const dur = Math.min(1, P.events[k].dur * secondsPerQuarter(dAbc.value));
+  tone(c, P.events[k].midi, c.currentTime + 0.02, Math.max(0.12, dur), c.destination);
+}
+
+function startPlayback() {
+  const P = edParse(dAbc.value);
+  if (P.error || !P.events.some(e => e.midi !== null)) return;
+  const c = getPlayCtx();
+  const spq = secondsPerQuarter(dAbc.value);
+  const out = c.createGain(); out.connect(c.destination);
+  const t0 = c.currentTime + 0.1;
+  const E = P.events;
+  // Tied pieces of the same pitch sound as one note.
+  for (let k = 0; k < E.length; k++) {
+    if (E[k].midi === null) continue;
+    let end = E[k].start + E[k].dur, j = k;
+    while (E[j].tie && E[j + 1] && E[j + 1].midi === E[k].midi) { j++; end = E[j].start + E[j].dur; }
+    tone(c, E[k].midi, t0 + E[k].start * spq, Math.max(0.06, (end - E[k].start) * spq - 0.015), out);
+    k = j;
+  }
+  playing = { out, t0, spq, events: E, cur: -1, beat: 0, total: P.totalBeats };
+  document.getElementById('edPlay').textContent = '■ Stop';
+  log('play ' + E.length + ' pieces at ' + Math.round(60 / spq) + ' quarter BPM');
+  const frame = () => {
+    if (!playing) return;
+    const beat = (c.currentTime - playing.t0) / playing.spq;
+    if (beat > playing.total + 0.1) { stopPlayback(); return; }
+    playing.beat = Math.max(0, beat);
+    playing.cur = E.findIndex(e => beat >= e.start && beat < e.start + e.dur);
+    edRender();
+    playing.raf = requestAnimationFrame(frame);
+  };
+  playing.raf = requestAnimationFrame(frame);
+}
+
+function stopPlayback() {
+  if (!playing) return;
+  cancelAnimationFrame(playing.raf);
+  const out = playing.out, c = playCtx;
+  playing = null;
+  try { // quick fade, then cut everything scheduled
+    out.gain.setValueAtTime(out.gain.value, c.currentTime);
+    out.gain.linearRampToValueAtTime(0, c.currentTime + 0.05);
+    setTimeout(() => out.disconnect(), 80);
+  } catch (e) { out.disconnect(); }
+  document.getElementById('edPlay').textContent = '▶ Play';
+  edRender();
+}
+document.getElementById('edPlay').addEventListener('click', () => { if (playing) stopPlayback(); else startPlayback(); });
+document.addEventListener('visibilitychange', () => { if (document.hidden) stopPlayback(); });
 
 // ---------- ABC -> notes (for training; K:C only) ----------
 
@@ -2033,6 +2141,7 @@ function route() {
     }
   }
   lastHash = h;
+  stopPlayback();
   const view = h.startsWith('#/melody/') ? 'melody' : h.startsWith('#/train/') ? 'train' : h === '#/melodies' ? 'melodies' : 'record';
   // Leaving the Record or training screen ends it first, so a recording cut short is saved before the list is drawn.
   if (ctx && view !== (mode === 'listen' ? 'record' : mode)) stop();
