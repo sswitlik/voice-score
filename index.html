@@ -80,6 +80,18 @@
   #tAbc .n.done { color: #777; }
   #tAbc .n.cur { background: #c0392b; color: #fff; }
   #tError { color: #f77; }
+  #edBox { margin-top: 12px; text-align: left; }
+  #edRow { display: flex; background: #1b1b1b; border: 1px solid #333; border-radius: 6px; overflow: hidden; }
+  #edAxis { display: block; flex: none; }
+  #edWrap { overflow-x: auto; flex: 1; min-width: 0; }
+  #edCanvas { display: block; touch-action: pan-x; }
+  #edCanvas:focus { outline: 1px solid #9ad; }
+  #edBars { color: #f77; font-size: 0.85rem; margin-top: 6px; }
+  #edInfo { color: #ccc; font-size: 0.9rem; margin: 8px 0 6px; min-height: 1.3em; text-align: center; }
+  #edTools { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+  #edTools button { padding: 8px 4px; }
+  #edTools #edMerge, #edTools #edUndo { grid-column: span 2; }
+  #edError { color: #f77; font-size: 0.85rem; }
   #pcBox { margin: 6px auto 14px; text-align: left; }
   #pcLegend { color: #9c9c9c; font-size: 0.8rem; display: flex; align-items: center; gap: 6px; margin-bottom: 4px; }
   #pcLegend .k { display: inline-block; }
@@ -201,6 +213,24 @@ window.addEventListener('unhandledrejection', e => log('UNHANDLED ' + (e.reason 
   <div id="detail">
     <h2 id="dName"></h2>
     <div id="dMeta" class="meta"></div>
+    <div id="edBox">
+      <div id="edRow"><canvas id="edAxis" aria-hidden="true"></canvas><div id="edWrap"><canvas id="edCanvas" tabindex="0" aria-label="Melody notes: tap one to select it"></canvas></div></div>
+      <div id="edBars"></div>
+      <div id="edInfo">Tap a note to edit it</div>
+      <div id="edTools">
+        <button id="edPrev" class="small" title="Select previous">◀</button>
+        <button id="edDown" class="small">▼ ½ tone</button>
+        <button id="edUp" class="small">▲ ½ tone</button>
+        <button id="edNext" class="small" title="Select next">▶</button>
+        <button id="edShorter" class="small">Shorter</button>
+        <button id="edLonger" class="small">Longer</button>
+        <button id="edMerge" class="small">Merge with next</button>
+        <button id="edDup" class="small">Duplicate</button>
+        <button id="edDel" class="small danger">Delete</button>
+        <button id="edUndo" class="small">Undo</button>
+      </div>
+      <p id="edError"></p>
+    </div>
     <textarea id="dAbc" style="margin-top:12px" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off"></textarea>
     <p id="dDirty" hidden>Unsaved changes</p>
     <div class="actions" id="dEditActions" hidden>
@@ -958,10 +988,13 @@ function renderDetail(id) {
   document.getElementById('dName').textContent = m.name;
   document.getElementById('dMeta').textContent = fmtDate(m.created) + ' · ' + m.bpm + ' BPM' + (m.edited ? ' · edited ' + fmtDate(m.edited) : '');
   dAbc.value = m.abc;
+  if (currentEditorId !== id) { edSel = -1; currentEditorId = id; }
+  edUndo = [];
   showDirty();
-  requestAnimationFrame(autoGrow);
+  requestAnimationFrame(() => { autoGrow(); edRender(); });
 }
-dAbc.addEventListener('input', () => { autoGrow(); showDirty(); });
+dAbc.addEventListener('input', () => { autoGrow(); showDirty(); edRender(); });
+let currentEditorId = null;
 document.getElementById('dSave').addEventListener('click', () => {
   const abc = dAbc.value;
   const t = /^T:(.*)$/m.exec(abc);
@@ -1006,10 +1039,273 @@ document.getElementById('dDelete').addEventListener('click', () => {
 document.getElementById('dTrain').addEventListener('click', () => { location.hash = '#/train/' + currentId; });
 openSavedBtn.addEventListener('click', () => { if (lastSavedId) location.hash = '#/melody/' + lastSavedId; });
 
+// ---------- Note editor (piano roll over the draft ABC) ----------
+// Works on the text in the ABC box, piece by piece (each written note or rest), so Save / Revert apply as for typing.
+// Bars are never re-flowed: a bar that no longer adds up is tinted red and listed.
+
+const ED = { h: 190, axisW: 34, padL: 4, padR: 10, padT: 8, padB: 16, pxPerBeat: 48,
+  surface: '#1b1b1b', grid: '#262626', bar: '#474747', ink2: '#9c9c9c', note: '#338ced', sel: '#8fc1ff', rest: '#3a3a3a', bad: 'rgba(255,90,90,0.13)' };
+const edCanvas = document.getElementById('edCanvas'), edWrap = document.getElementById('edWrap');
+let edSel = -1, edUndo = [], edGeom = null, edParsed = null;
+
+const fracOf = x => { for (let d = 1; d <= 96; d++) { const n = Math.round(x * d); if (Math.abs(x * d - n) < 1e-6) { const g = gcd(n, d); return [n / g, d / g]; } } return [Math.round(x * 96), 96]; };
+// ABC length suffix for a length in L units: '', 2, /, /4, 3/2, 4/3 …
+function lenText(x) {
+  const [n, d] = fracOf(x);
+  if (d === 1) return n === 1 ? '' : String(n);
+  if (n === 1) return d === 2 ? '/' : '/' + d;
+  return n + '/' + d;
+}
+// A length as a fraction of a whole note, for display: 1/8, 3/16, 1/12 …
+const wholeText = (lenL, unit) => { const [n, d] = fracOf(lenL * unit); return d === 1 ? String(n) : n + '/' + d; };
+const realL = ev => ev.dur / (ev.unit * 4);
+
+const edParse = text => parseAbc(text, { pieces: true });
+
+// Applies text edits [{from, to, text}] (non-overlapping) to `text`.
+function applyEdits(text, edits) {
+  edits.sort((a, b) => b.from - a.from);
+  for (const e of edits) text = text.slice(0, e.from) + e.text + text.slice(e.to);
+  return text;
+}
+
+// Writes the involved tuplets / broken rhythms out as plain notes with their exact lengths (C2 in a triplet → C4/3).
+function dissolve(text, idxs) {
+  const P = edParse(text);
+  const groups = new Set();
+  for (const k of idxs) { const ev = P.events[k]; if (!ev) continue; if (ev.tup) groups.add(ev.tup); if (ev.brk) groups.add(ev.brk); }
+  if (!groups.size) return text;
+  const edits = [], done = new Set();
+  for (const g of groups) {
+    edits.push({ from: g.from, to: g.to, text: '' });
+    for (const ev of g.members) if (!done.has(ev)) {
+      done.add(ev);
+      edits.push({ from: ev.pitchEnd, to: ev.to, text: lenText(realL(ev)) });
+    }
+  }
+  return applyEdits(text, edits);
+}
+
+// After an edit, makes every piece sound as intended: a note whose pitch changed because an accidental earlier
+// in its bar was added or removed gets an explicit ^ or =. Other spellings are left as written.
+function spell(midi, explicit) {
+  const plain = abcPitch(midi, {});
+  if (!explicit || plain[0] === '^') return plain;
+  return '=' + plain;
+}
+function fixPitches(text, intended) {
+  for (let guard = 0; guard < 400; guard++) {
+    const P = edParse(text);
+    if (P.error || P.events.length !== intended.length) return text;
+    const k = P.events.findIndex((ev, j) => ev.midi !== intended[j]);
+    if (k < 0) return text;
+    const ev = P.events[k];
+    text = text.slice(0, ev.from) + spell(intended[k], true) + text.slice(ev.pitchEnd);
+  }
+  return text;
+}
+
+function edApply(op) {
+  const before = dAbc.value;
+  let text = before;
+  let P = edParse(text);
+  if (P.error || !P.events[edSel]) return;
+  let k = edSel, sel = k;
+  const structural = op !== 'up' && op !== 'down';
+  if (structural) {
+    text = dissolve(text, op === 'merge' ? [k, k + 1] : [k]);
+    P = edParse(text);
+  }
+  const E = P.events, ev = E[k];
+  const intended = E.map(e => e.midi);
+  const edits = [];
+  const tokenText = e => text.slice(e.from, e.to);
+  if (op === 'up' || op === 'down') {
+    if (ev.midi === null) return;
+    const m = ev.midi + (op === 'up' ? 1 : -1);
+    if (m < 24 || m > 108) return;
+    intended[k] = m;
+    edits.push({ from: ev.from, to: ev.pitchEnd, text: spell(m, false) });
+  } else if (op === 'longer' || op === 'shorter') {
+    const len = realL(ev) + (op === 'longer' ? 1 : -1);
+    if (len <= 1e-9) return;
+    edits.push({ from: ev.pitchEnd, to: ev.to, text: lenText(len) });
+  } else if (op === 'dup') {
+    edits.push({ from: ev.to, to: ev.to, text: ' ' + tokenText(ev) });
+    intended.splice(k + 1, 0, ev.midi);
+    sel = k + 1;
+  } else if (op === 'del') {
+    let to = ev.tie ? ev.tiePos + 1 : ev.to;
+    if (/^$| |\n/.test(text[ev.from - 1] || '') && text[to] === ' ') to++;
+    edits.push({ from: ev.from, to, text: '' });
+    const prev = E[k - 1];
+    if (prev && prev.tie) edits.push({ from: prev.tiePos, to: prev.tiePos + 1, text: '' });
+    intended.splice(k, 1);
+    sel = Math.min(k, E.length - 2);
+  } else if (op === 'merge') {
+    const nx = E[k + 1];
+    if (!nx) return;
+    // Selected note takes the next one's time; a tie from the next note moves onto it.
+    edits.push({ from: ev.pitchEnd, to: ev.tie ? ev.tiePos + 1 : ev.to, text: lenText(realL(ev) + realL(nx)) + (nx.tie && ev.midi !== null ? '-' : '') });
+    let to = nx.tie ? nx.tiePos + 1 : nx.to;
+    if (/^$| |\n/.test(text[nx.from - 1] || '') && text[to] === ' ') to++;
+    edits.push({ from: nx.from, to, text: '' });
+    intended.splice(k + 1, 1);
+  }
+  text = fixPitches(applyEdits(text, edits), intended);
+  if (text === before) return;
+  edUndo.push(before);
+  dAbc.value = text;
+  edSel = sel;
+  autoGrow(); showDirty(); edRender();
+  log('edit ' + op + ' piece ' + (k + 1));
+}
+
+function edRender() {
+  const P = edParse(dAbc.value);
+  edParsed = P;
+  const err = document.getElementById('edError');
+  const tools = document.querySelectorAll('#edTools button');
+  document.getElementById('edUndo').disabled = !edUndo.length;
+  if (P.error) {
+    err.textContent = 'Note editor: ' + P.error.replace('Training only supports', 'The editor only supports').replace(' in training', '');
+    document.getElementById('edRow').hidden = true;
+    document.getElementById('edBars').textContent = '';
+    document.getElementById('edInfo').textContent = '';
+    tools.forEach(b => { if (b.id !== 'edUndo') b.disabled = true; });
+    return;
+  }
+  err.textContent = '';
+  document.getElementById('edRow').hidden = false;
+  const E = P.events;
+  if (edSel >= E.length) edSel = E.length - 1;
+
+  // Bars that don't add up.
+  const badBars = [];
+  if (P.barBeats) P.bars.forEach((b, i) => {
+    const d = b.end - b.start - P.barBeats;
+    if (Math.abs(d) > 1e-6) badBars.push({ i, b, d });
+  });
+  const unitL = (E.find(e => e.midi !== null) || E[0] || { unit: 1 / 8 }).unit;
+  document.getElementById('edBars').textContent = badBars.map(x =>
+    'Bar ' + (x.i + 1) + ' is ' + wholeText(Math.abs(x.d) / (unitL * 4), unitL) + ' too ' + (x.d > 0 ? 'long' : 'short')).join(' · ');
+
+  // Draw.
+  const notes = E.filter(e => e.midi !== null);
+  let lo = notes.length ? Math.min(...notes.map(e => e.midi)) - 2 : 58, hi = notes.length ? Math.max(...notes.map(e => e.midi)) + 2 : 70;
+  if (hi - lo < 12) { const c = (hi + lo) / 2; lo = Math.floor(c - 6); hi = lo + 12; }
+  const wrapW = edWrap.clientWidth || 320, H = ED.h;
+  const total = Math.max(P.totalBeats, 1);
+  const W = Math.max(wrapW, ED.padL + ED.padR + total * ED.pxPerBeat);
+  const dpr = window.devicePixelRatio || 1;
+  const size = (c, w, h) => { if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) { c.width = Math.round(w * dpr); c.height = Math.round(h * dpr); c.style.width = w + 'px'; c.style.height = h + 'px'; } };
+  size(edCanvas, W, H);
+  const g = edCanvas.getContext('2d');
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const x = b => ED.padL + b / total * (W - ED.padL - ED.padR);
+  const rowH = (H - ED.padT - ED.padB) / (hi - lo + 1);
+  const yTop = m => ED.padT + (hi - m) * rowH;
+  edGeom = { x, total, W };
+  g.fillStyle = ED.surface; g.fillRect(0, 0, W, H);
+  for (const bb of badBars) { g.fillStyle = ED.bad; g.fillRect(x(bb.b.start), ED.padT, x(bb.b.end) - x(bb.b.start), H - ED.padT - ED.padB); }
+  for (let m = lo; m <= hi + 1; m++) { g.fillStyle = ED.grid; g.fillRect(ED.padL, Math.round(yTop(m - 1)), W - ED.padL - ED.padR, 1); }
+  g.font = '10px system-ui, sans-serif'; g.textBaseline = 'alphabetic'; g.textAlign = 'left';
+  P.bars.forEach((b, i) => {
+    g.fillStyle = ED.bar; g.fillRect(Math.round(x(b.start)), ED.padT, 1, H - ED.padT - ED.padB);
+    g.fillStyle = ED.ink2; g.fillText(String(i + 1), x(b.start) + 3, H - 4);
+  });
+  if (P.bars.length) { g.fillStyle = ED.bar; g.fillRect(Math.round(x(P.bars[P.bars.length - 1].end)), ED.padT, 1, H - ED.padT - ED.padB); }
+  E.forEach((e, k) => {
+    const x0 = x(e.start) + 1, w = Math.max(3, x(e.start + e.dur) - x(e.start) - 2);
+    const selected = k === edSel;
+    if (e.midi === null) { // rest: a low bar along the bottom
+      g.fillStyle = selected ? ED.sel : ED.rest;
+      g.fillRect(x0, H - ED.padB - 5, w, 4);
+      return;
+    }
+    const y0 = yTop(e.midi) + 1, h = Math.max(4, rowH - 2);
+    g.fillStyle = selected ? ED.sel : ED.note;
+    g.beginPath(); g.roundRect(x0, y0, w, h, 2); g.fill();
+    if (e.tie) { g.fillStyle = ED.ink2; g.fillRect(x0 + w, y0 + h / 2 - 0.5, 3, 1); }
+  });
+
+  // Axis strip with note names.
+  const axis = document.getElementById('edAxis');
+  size(axis, ED.axisW, H);
+  const ga = axis.getContext('2d');
+  ga.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ga.fillStyle = ED.surface; ga.fillRect(0, 0, ED.axisW, H);
+  ga.font = '10px system-ui, sans-serif'; ga.textAlign = 'right'; ga.textBaseline = 'middle'; ga.fillStyle = ED.ink2;
+  for (let m = lo; m <= hi; m++) if (![1, 3, 6, 8, 10].includes(((m % 12) + 12) % 12)) ga.fillText(midiName(m), ED.axisW - 4, yTop(m) + rowH / 2);
+
+  // Selection info and which buttons apply.
+  const ev = E[edSel];
+  const has = !!ev, isNote = has && ev.midi !== null;
+  const set = (id, on) => { document.getElementById(id).disabled = !on; };
+  set('edPrev', has && edSel > 0); set('edNext', E.length > 0 && edSel < E.length - 1);
+  set('edUp', isNote && ev.midi < 108); set('edDown', isNote && ev.midi > 24);
+  set('edLonger', has && !ev.multi); set('edShorter', has && !ev.multi && realL(ev) > 1 + 1e-9);
+  set('edMerge', has && !ev.multi && edSel < E.length - 1 && !E[edSel + 1].multi);
+  set('edDup', has); set('edDel', has && E.length > 1);
+  const step = '1/' + Math.round(1 / unitL);
+  document.getElementById('edLonger').textContent = 'Longer +' + step;
+  document.getElementById('edShorter').textContent = 'Shorter −' + step;
+  document.getElementById('edInfo').textContent = has
+    ? (isNote ? midiName(ev.midi) : 'Rest') + ' · ' + wholeText(realL(ev), ev.unit) + (ev.tup ? ' (triplet)' : '') + (ev.tie ? ' · tied to next' : '')
+      + ' · bar ' + (ev.bar + 1) + ' · ' + (edSel + 1) + ' of ' + E.length
+    : 'Tap a note to edit it';
+  // Keep the selection in view.
+  if (has) {
+    const px = x(ev.start);
+    if (px < edWrap.scrollLeft || px > edWrap.scrollLeft + wrapW - 40) edWrap.scrollLeft = px - wrapW / 3;
+  }
+}
+
+edCanvas.addEventListener('pointerdown', e => {
+  if (!edParsed || edParsed.error || !edGeom) return;
+  const r = edCanvas.getBoundingClientRect();
+  const px = e.clientX - r.left;
+  const E = edParsed.events;
+  let best = -1, bestD = Infinity;
+  E.forEach((ev, k) => {
+    const a = edGeom.x(ev.start), b = edGeom.x(ev.start + ev.dur);
+    const d = px < a ? a - px : px > b ? px - b : 0;
+    if (d < bestD) { bestD = d; best = k; }
+  });
+  if (best >= 0) { edSel = best; edRender(); }
+});
+edCanvas.addEventListener('keydown', e => {
+  const map = { ArrowLeft: 'prev', ArrowRight: 'next', ArrowUp: 'up', ArrowDown: 'down', Delete: 'del', Backspace: 'del' };
+  if (!map[e.key]) return;
+  e.preventDefault();
+  if (map[e.key] === 'prev') edMove(-1); else if (map[e.key] === 'next') edMove(1); else edApply(map[e.key]);
+});
+function edMove(d) {
+  if (!edParsed || edParsed.error) return;
+  edSel = Math.max(0, Math.min(edParsed.events.length - 1, (edSel < 0 ? (d > 0 ? -1 : edParsed.events.length) : edSel) + d));
+  edRender();
+}
+document.getElementById('edPrev').addEventListener('click', () => edMove(-1));
+document.getElementById('edNext').addEventListener('click', () => edMove(1));
+document.getElementById('edUp').addEventListener('click', () => edApply('up'));
+document.getElementById('edDown').addEventListener('click', () => edApply('down'));
+document.getElementById('edLonger').addEventListener('click', () => edApply('longer'));
+document.getElementById('edShorter').addEventListener('click', () => edApply('shorter'));
+document.getElementById('edMerge').addEventListener('click', () => edApply('merge'));
+document.getElementById('edDup').addEventListener('click', () => edApply('dup'));
+document.getElementById('edDel').addEventListener('click', () => edApply('del'));
+document.getElementById('edUndo').addEventListener('click', () => {
+  if (!edUndo.length) return;
+  dAbc.value = edUndo.pop();
+  autoGrow(); showDirty(); edRender();
+});
+window.addEventListener('resize', () => { if (mode !== 'train' && document.getElementById('view-melody').classList.contains('active')) edRender(); });
+
 // ---------- ABC -> notes (for training; K:C only) ----------
 
 // Reads the tune body into timed notes: {start, dur (quarter-note beats), midi|null, ranges: [[from, to]] in the text}.
-function parseAbc(abc) {
+function parseAbc(abc, opts = {}) {
+  const pieces = !!opts.pieces; // editor mode: every written note/rest separate, raw quarter-note beats, bar info
   const fail = msg => ({ error: msg });
   const field = k => { const r = new RegExp('^' + k + ':\\s*(.*)$', 'm').exec(abc); return r ? r[1].replace(/%.*/, '').trim() : null; };
   const isC = k => !k || /^(C|Cmaj|Cmajor|C major|Cion|none)$/i.test(k.trim());
@@ -1032,15 +1328,27 @@ function parseAbc(abc) {
   const LETTER = { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 };
   const ACC = { '^^': 2, '^': 1, '=': 0, '_': -1, '__': -2 };
   const events = [];
-  let pos = 0, barAcc = {}, tuplet = null, broken = null, lastNote = null;
+  let pos = 0, barAcc = {}, tuplet = null, broken = null, brokenObj = null, lastNote = null;
+  let bar = 0, barStart = 0;
+  const bars = [];
   const lenOf = (num, slashes, den) => {
     let n = num ? Number(num) : 1;
     if (slashes) n /= den ? Number(den) : Math.pow(2, slashes.length);
     return n * unit * 4;
   };
-  const push = (midi, dur, from, to) => {
+  const push = (midi, dur, from, to, pitchEnd, extra) => {
+    const tup = tuplet ? tuplet.marker : null, brk = broken ? brokenObj : null;
     if (tuplet) { dur *= tuplet.q / tuplet.p; if (--tuplet.r === 0) tuplet = null; }
-    if (broken) { dur *= broken; broken = null; }
+    if (broken) { dur *= broken; broken = null; brokenObj = null; }
+    if (pieces) {
+      const ev = { start: pos, dur, midi, ranges: [[from, to]], from, to, pitchEnd, unit, bar, tup, brk, tie: false, ...extra };
+      if (tup) tup.members.push(ev);
+      if (brk) brk.members.push(ev);
+      events.push(ev);
+      lastNote = ev;
+      pos += dur;
+      return;
+    }
     if (midi !== null && lastNote && lastNote.tie && lastNote.midi === midi) { // tied: one longer note
       lastNote.dur += dur; lastNote.ranges.push([from, to]); lastNote.tie = false;
     } else {
@@ -1070,10 +1378,17 @@ function parseAbc(abc) {
       i = end < 0 ? abc.length : end + 1; continue;
     }
     if (ch === '[' && /^\[[\^_=A-Ga-gzx]/.test(abc.slice(i, i + 2))) return fail('Chords ([CEG]) are not supported in training.');
-    if (ch === '|') { barAcc = {}; i++; continue; }
-    if (ch === '-') { if (lastNote && lastNote.midi !== null) lastNote.tie = true; i++; continue; }
+    if (ch === '|') {
+      barAcc = {};
+      if (pos > barStart + 1e-9) { bars.push({ start: barStart, end: pos }); bar++; barStart = pos; }
+      i++; continue;
+    }
+    if (ch === '-') { if (lastNote && lastNote.midi !== null) { lastNote.tie = true; lastNote.tiePos = i; } i++; continue; }
     if (ch === '>' || ch === '<') {
-      if (lastNote) { const f = ch === '>' ? 1.5 : 0.5; pos += lastNote.dur * (f - 1); lastNote.dur *= f; broken = ch === '>' ? 0.5 : 1.5; }
+      if (lastNote) {
+        const f = ch === '>' ? 1.5 : 0.5; pos += lastNote.dur * (f - 1); lastNote.dur *= f; broken = ch === '>' ? 0.5 : 1.5;
+        if (pieces) { brokenObj = { from: i, to: i + 1, members: [lastNote] }; lastNote.brk = brokenObj; }
+      }
       i++; continue;
     }
     if (ch === '(') {
@@ -1081,7 +1396,7 @@ function parseAbc(abc) {
       if (r) {
         const p = Number(r[1]);
         const q = r[2] ? Number(r[2]) : ({ 2: 3, 3: 2, 4: 3, 6: 2, 8: 3 }[p] || 2);
-        tuplet = { p, q, r: r[3] ? Number(r[3]) : p };
+        tuplet = { p, q, r: r[3] ? Number(r[3]) : p, marker: { from: i, to: i + r[0].length, members: [] } };
         i += r[0].length; continue;
       }
       i++; continue;
@@ -1094,14 +1409,18 @@ function parseAbc(abc) {
       const key = letter.toUpperCase() + octave;
       if (acc !== undefined) barAcc[key] = ACC[acc];
       const midi = 12 * (octave + 1) + LETTER[letter.toUpperCase()] + (barAcc[key] || 0);
-      push(midi, lenOf(num, sl, den), i, i + all.length);
+      push(midi, lenOf(num, sl, den), i, i + all.length, i + (acc || '').length + 1 + oct.length);
       i += all.length; continue;
     }
     r = /^([zx])(\d*)(\/*)(\d*)/.exec(abc.slice(i, i + 12));
-    if (r) { push(null, lenOf(r[2], r[3], r[4]), i, i + r[0].length); lastNote = null; i += r[0].length; continue; }
+    if (r) { push(null, lenOf(r[2], r[3], r[4]), i, i + r[0].length, i + 1); lastNote = pieces ? lastNote : null; i += r[0].length; continue; }
     r = /^Z(\d*)/.exec(abc.slice(i, i + 6));
-    if (r) { push(null, (r[1] ? Number(r[1]) : 1) * barBeats, i, i + r[0].length); lastNote = null; i += r[0].length; continue; }
+    if (r) { push(null, (r[1] ? Number(r[1]) : 1) * barBeats, i, i + r[0].length, i + 1, { multi: true }); lastNote = pieces ? lastNote : null; i += r[0].length; continue; }
     i++;
+  }
+  if (pieces) {
+    if (pos > barStart + 1e-9) bars.push({ start: barStart, end: pos });
+    return { events, bars, bodyStart, barBeats: M === 'none' ? null : barBeats, totalBeats: pos };
   }
   if (!events.some(e => e.midi !== null)) return fail('No notes found in the notation.');
   // Drop trailing rests: the session ends with the last note.
